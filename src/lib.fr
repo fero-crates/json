@@ -1,4 +1,4 @@
-//! JSON serialization and deserialization, as the serde_json crate.
+//! JSON serialization and deserialization.
 //!
 //! Values of types that implement [`Serialize`](serde::Serialize)
 //! and [`Deserialize`](serde::Deserialize) (usually through
@@ -53,19 +53,36 @@
 
 mod read;
 
+use std::{
+    clone::Clone,
+    cmp::{Eq, PartialEq},
+    collections::BTreeMap,
+    convert::{From, Into},
+    default::Default,
+    fmt::{self, Debug, Display},
+    io,
+    iter::{ExactSizeIterator, IntoIterator, Iterator},
+    marker::{Copy, Sized},
+    option::Option::{self, None, Some},
+    panic::panic,
+    result::Result::{self as StdResult, Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use serde::{
+    de::{
+        self, Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess,
+        Unexpected, VariantAccess, Visitor,
+    },
+    ser::{
+        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer as _,
+    },
+};
+
 use self::read::MapKey;
 pub use self::read::{Deserializer, IoRead, Read, Reference, SliceRead, StrRead, StreamDeserializer};
-use std::{clone::Clone, cmp::{Eq, PartialEq}, collections::BTreeMap, convert::{From, Into}, default::Default, fmt::{self, Debug, Display}, io, iter::{ExactSizeIterator, IntoIterator, Iterator}, marker::{Copy, Sized}, option::Option::{self, None, Some}, panic::panic, result::Result::{self as StdResult, Err, Ok}, string::{String, ToString}, vec::Vec};
-use serde::{
-        de::{
-            self, Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess,
-            Unexpected, VariantAccess, Visitor,
-        },
-        ser::{
-            self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
-            SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer as _,
-        },
-    };
 
 /// Alias for a `Result` with the error type [`Error`].
 pub type Result<T> = StdResult<T, Error>;
@@ -79,8 +96,8 @@ pub type Result<T> = StdResult<T, Error>;
 /// functions for an I/O error. Its message starts with `json: ` (an I/O
 /// error's is the I/O error's); when reading, the byte offset in the input
 /// where the error was found follows it. [`classify`](Error::classify) tells
-/// the kinds apart (as serde_json's), and [`line`](Error::line) and
-/// [`column`](Error::column) give the position.
+/// the kinds apart, and [`line`](Error::line) and [`column`](Error::column)
+/// give the position.
 ///
 /// # Examples
 ///
@@ -106,7 +123,7 @@ pub struct Error {
     io: Option<io::Error>,
 }
 
-/// The kinds of [`Error`] (serde_json's `Category`).
+/// The kinds of [`Error`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     /// Reading or writing the underlying stream failed.
@@ -148,8 +165,7 @@ impl Debug for Error {
 }
 
 impl Error {
-    /// Whether it is an I/O error of a writer or reader (as serde_json's
-    /// `Error::is_io`).
+    /// Whether it is an I/O error of a writer or reader.
     pub fn is_io(&self) -> bool {
         self.category == Category::Io
     }
@@ -409,10 +425,9 @@ pub fn from_slice<'a, T: Deserialize<'a>>(v: &'a [u8]) -> Result<T> {
 
 /// Deserializes a value of type `T` from the JSON text a reader gives (as
 /// [`from_slice`]), reading it in parts of 32 KB as the parsing goes (an
-/// [`IoRead`]): the input is not all read into memory first. Like
-/// serde_json's, it reads to the end of the input (only whitespace may
-/// follow the value); to read a value and stop, or a sequence of values, use
-/// a [`Deserializer`].
+/// [`IoRead`]): the input is not all read into memory first. It reads to the
+/// end of the input (only whitespace may follow the value); to read a value
+/// and stop, or a sequence of values, use a [`Deserializer`].
 ///
 /// # Errors
 ///
@@ -423,6 +438,7 @@ pub fn from_slice<'a, T: Deserialize<'a>>(v: &'a [u8]) -> Result<T> {
 ///
 /// ```
 /// use std::io::Cursor;
+///
 /// use json;
 ///
 /// let r = Cursor::new(b"{\"a\": 1}".to_vec());
@@ -487,17 +503,17 @@ pub fn to_writer_pretty<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -
 
 // --- Writing -----------------------------------------------------------------
 
-/// Writes values as JSON text into a writer (serde_json's `Serializer`).
+/// Writes values as JSON text into a writer.
 ///
-/// `&mut Serializer<W, F>` implements serde's
-/// [`Serializer`](serde::Serializer): `x.serialize(&mut ser)` writes
+/// `&mut Serializer<W, F>` implements
+/// [`serde::Serializer`](serde::Serializer): `x.serialize(&mut ser)` writes
 /// `x`, and several values can be written one after another. The text is
 /// gathered in a buffer of its own and handed to the writer whenever about
 /// 32 KB have gathered and when a value is complete, so a writer that is
 /// slow to write to (a file, a socket) needs no
-/// [`BufWriter`](std::io::BufWriter) around it, unlike serde_json's. The
-/// formatter `F` places the whitespace: [`CompactFormatter`] (none, the
-/// default) or [`PrettyFormatter`].
+/// [`BufWriter`](std::io::BufWriter) around it. The formatter `F` places the
+/// whitespace: [`CompactFormatter`] (none, the default) or
+/// [`PrettyFormatter`].
 ///
 /// [`to_writer`] and [`to_writer_pretty`] write one value with it.
 ///
@@ -689,8 +705,7 @@ const HEX: &[u8] = b"0123456789abcdef";
 const SPILL: usize = 32768;
 
 /// Where a [`Serializer`] puts whitespace and punctuation between the
-/// values it writes (the part of serde_json's `Formatter` that is not about
-/// writing the values themselves).
+/// values it writes.
 ///
 /// Each method appends to `out`, the text being written; the defaults write
 /// compact JSON. [`CompactFormatter`] and [`PrettyFormatter`] implement it.
@@ -744,16 +759,15 @@ pub trait Formatter {
     fn end_object_value(&mut self, _out: &mut Vec<u8>) {}
 }
 
-/// Compact JSON: no whitespace (serde_json's `CompactFormatter`).
+/// Compact JSON: no whitespace.
 #[derive(Clone, Debug, Default)]
 pub struct CompactFormatter;
 
 impl Formatter for CompactFormatter {}
 
-/// Pretty-printed JSON (serde_json's `PrettyFormatter`): each array element
-/// and object member on a line of its own, indented by a string per level
-/// (two spaces by default), `": "` after a key, and `[]` and `{}` for
-/// empty arrays and objects.
+/// Pretty-printed JSON: each array element and object member on a line of
+/// its own, indented by a string per level (two spaces by default), `": "`
+/// after a key, and `[]` and `{}` for empty arrays and objects.
 #[derive(Clone, Debug)]
 pub struct PrettyFormatter<'a> {
     indent: &'a [u8],
@@ -849,8 +863,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     }
 }
 
-/// An array or object being written by a [`Serializer`] (serde_json's
-/// `Compound`).
+/// An array or object being written by a [`Serializer`].
 ///
 /// It implements `SerializeSeq`, `SerializeMap`, `SerializeStruct` and the
 /// other compound serializers of [`serde::ser`]; `end` writes the
@@ -943,14 +956,12 @@ impl<'a, W: io::Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F
     }
 
     fn serialize_i128(self, v: i128) -> Result<()> {
-        self.out
-            .extend_from_slice(format!("{}", v).as_bytes());
+        self.out.extend_from_slice(format!("{}", v).as_bytes());
         self.done()
     }
 
     fn serialize_u128(self, v: u128) -> Result<()> {
-        self.out
-            .extend_from_slice(format!("{}", v).as_bytes());
+        self.out.extend_from_slice(format!("{}", v).as_bytes());
         self.done()
     }
 
@@ -1353,7 +1364,7 @@ impl<'de> de::Deserializer<'de> for Name {
 
 // --- Any JSON ----------------------------------------------------------------
 
-/// Any valid JSON value, as serde_json's `Value`.
+/// Any valid JSON value.
 ///
 /// Read JSON into a `Value` with [`from_str`] when its shape is not known in
 /// advance, and inspect it with [`get`](Value::get) and the `as_*` and
@@ -1467,8 +1478,7 @@ impl Number {
     }
 
     /// Returns the number as an `f64` (an integer converted, possibly
-    /// losing precision). As serde_json's, it is always `Some` (a JSON number
-    /// is finite).
+    /// losing precision). Always returns `Some` (a JSON number is finite).
     ///
     /// # Examples
     ///
@@ -1644,8 +1654,7 @@ impl Value {
     }
 
     /// Returns the member of an object a key (`&str`, `String`) names, or
-    /// the element of an array at a position (`usize`): see [`Index`]
-    /// (serde_json's `get`).
+    /// the element of an array at a position (`usize`): see [`Index`].
     ///
     /// Returns `None` if the value is not an object (an array) or has no such
     /// member (element). `v["key"]` and `v[i]` give `null` instead.
@@ -1777,12 +1786,11 @@ impl<'de> Deserialize<'de> for Value {
     }
 }
 
-/// A JSON object's members (serde_json's `Map`, a `BTreeMap` here: keys
-/// in order).
+/// A JSON object's members, stored in a `BTreeMap` so keys are kept in
+/// order.
 pub type Map<K, V> = BTreeMap<K, V>;
 
-/// Converts a value into a [`Value`] (serde_json's `to_value`), with a
-/// [`ValueSerializer`].
+/// Converts a value into a [`Value`] using a [`ValueSerializer`].
 ///
 /// The value is as [`from_str`] would read from the JSON text [`to_string`]
 /// writes, without the text: map keys become strings, struct fields an
@@ -1822,8 +1830,8 @@ pub fn to_value<T: Serialize + ?Sized>(x: &T) -> Result<Value> {
     x.serialize(ValueSerializer)
 }
 
-/// Reads a `T` from a [`Value`] (serde_json's `from_value`): the value is
-/// the [`Deserializer`](serde::Deserializer).
+/// Reads a `T` from a [`Value`]: the value acts as the
+/// [`Deserializer`](serde::Deserializer).
 ///
 /// # Errors
 ///
@@ -1900,10 +1908,10 @@ fn invalid_length(len: usize, what: &str) -> Error {
 
 // --- Value as a Deserializer -------------------------------------------------
 
-/// A `Value` is a [`Deserializer`](serde::Deserializer) (as
-/// serde_json's): [`from_value`] reads any `T: DeserializeOwned` from one,
-/// taking its strings without copying them. `&'de Value` is one too, leaving
-/// the value as it is and borrowing its strings for `'de`.
+/// A `Value` is a [`Deserializer`](serde::Deserializer): [`from_value`]
+/// reads any `T: DeserializeOwned` from one, taking its strings without
+/// copying them. `&'de Value` is one too, leaving the value as it is and
+/// borrowing its strings for `'de`.
 impl<'de> de::Deserializer<'de> for Value {
     type Error = Error;
 
@@ -2279,8 +2287,8 @@ impl<'de> VariantAccess<'de> for ValueVariantRef<'de> {
 
 // --- Value from Serialize ----------------------------------------------------
 
-/// The [`Serializer`](serde::Serializer) whose output is a [`Value`]
-/// (serde_json's `value::Serializer`), behind [`to_value`].
+/// The [`Serializer`](serde::Serializer) whose output is a [`Value`],
+/// used by [`to_value`].
 ///
 /// # Examples
 ///
@@ -2663,8 +2671,8 @@ impl_from_unsigned_for_value!(u32);
 impl_from_unsigned_for_value!(usize);
 
 impl From<f64> for Value {
-    /// A number (NaN and the infinities, which JSON cannot write, are
-    /// `null`, as serde_json's).
+    /// A number (NaN and the infinities, which JSON cannot write, become
+    /// `null`).
     fn from(x: f64) -> Value {
         if x.is_finite() {
             Value::Number(Number::Float(x))
@@ -2750,7 +2758,7 @@ impl<'a> std::ops::Index<&'a str> for Value {
     type Output = Value;
 
     /// The member named key of an object; `null` if there is none or this
-    /// is not an object (serde_json's).
+    /// is not an object.
     ///
     /// # Examples
     ///
@@ -2790,7 +2798,7 @@ impl std::ops::Index<usize> for Value {
 
 impl<'a> std::ops::IndexMut<&'a str> for Value {
     /// The member named key of an object, added as `null` if there is none;
-    /// a `null` value first becomes an empty object (serde_json's).
+    /// a `null` value first becomes an empty object.
     ///
     /// # Panics
     ///
@@ -2846,9 +2854,9 @@ impl std::ops::IndexMut<usize> for Value {
     }
 }
 
-/// What [`Value::get`] and [`Value::get_mut`] take (serde_json's
-/// `value::Index`): a key (`&str`, `String`, `&String`) for an object's
-/// member, a `usize` for an array's element.
+/// What [`Value::get`] and [`Value::get_mut`] take: a key (`&str`,
+/// `String`, `&String`) for an object's member, or a `usize` for an
+/// array's element.
 pub trait Index {
     /// The member or element of `v` it leads to, if any.
     fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value>;
@@ -3149,7 +3157,7 @@ impl Value {
     }
 }
 
-/// Construct a [`Value`] from a JSON literal (serde_json's `json!`).
+/// Construct a [`Value`] from a JSON literal.
 ///
 /// Variables and arbitrary expressions implementing
 /// [`Serialize`](serde::Serialize) can be interpolated directly, and

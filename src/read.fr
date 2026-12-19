@@ -1,5 +1,5 @@
-//! The reading side, as serde_json's `de` and `read` modules: a
-//! [`Deserializer`] reads JSON text from a [`Read`] — the text of a `&str`
+//! The reading side of JSON deserialization: a [`Deserializer`] reads JSON
+//! text from a [`Read`] — the text of a `&str`
 //! ([`StrRead`]), bytes ([`SliceRead`]) or an
 //! [`io::Read`](std::io::Read) read in chunks as the parsing goes
 //! ([`IoRead`]) — and a [`StreamDeserializer`] reads a sequence of values
@@ -10,19 +10,28 @@
 //! delivered to visitors via `visit_borrowed_str` for zero-copy
 //! deserialization.
 
-use super::{Category, Error, Result, error};
-use std::{io, iter::Iterator, marker::PhantomData, ops::Deref, option::Option::{self, None, Some}, result::Result::{Err, Ok}, string::{String, ToString}, vec::Vec};
+use std::{
+    io,
+    iter::Iterator,
+    marker::PhantomData,
+    ops::Deref,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
+};
+
 use serde::de::{
-        self, Deserialize, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
-        Visitor,
-    };
+    self, Deserialize, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
+
+use super::{Category, Error, Result, error};
 
 // --- Zero-copy string reference ---------------------------------------------
 
-/// A string slice read from JSON input (as serde_json's `de::Reference`):
-/// either borrowed directly from the input buffer for `'de` (zero-copy, when
-/// there are no escape sequences), or copied/unescaped into a scratch buffer
-/// for `'s`.
+/// A string slice read from JSON input: either borrowed directly from the
+/// input buffer for `'de` (zero-copy, when there are no escape sequences),
+/// or copied/unescaped into a scratch buffer for `'s`.
 pub enum Reference<'de, 's> {
     /// Borrowed directly from the `'de` input.
     Borrowed(&'de str),
@@ -51,9 +60,9 @@ impl<'de, 's> Deref for Reference<'de, 's> {
 
 // --- Where the text comes from ----------------------------------------------
 
-/// Where a [`Deserializer`] reads its text from (serde_json's `de::Read<'de>`):
-/// [`StrRead`] for a `&'de str`, [`SliceRead`] for `&'de [u8]`, [`IoRead`] for
-/// an [`io::Read`](std::io::Read).
+/// Where a [`Deserializer`] reads its text from: [`StrRead`] for a
+/// `&'de str`, [`SliceRead`] for `&'de [u8]`, [`IoRead`] for an
+/// [`io::Read`](std::io::Read).
 ///
 /// The input comes in parts (a `&str` or a slice is one part); the
 /// deserializer is done with a part when it asks for the next, and copies
@@ -83,8 +92,8 @@ pub trait Read<'de> {
     fn is_utf8(&self) -> bool;
 }
 
-/// The text of a `&str` (serde_json's `de::StrRead`): strings without
-/// escapes are borrowed directly from it with zero copying.
+/// The text of a `&str`: strings without escapes are borrowed directly from
+/// it with zero copying.
 pub struct StrRead<'a> {
     s: &'a [u8],
     // 0: before first next_part, 1: active, 2: eof.
@@ -128,9 +137,9 @@ impl<'a> Read<'a> for StrRead<'a> {
     }
 }
 
-/// Bytes of JSON text (serde_json's `de::SliceRead`); bytes that are not
-/// UTF-8 are an error (all of them are checked before reading). Strings
-/// without escapes are borrowed directly from the slice with zero copying.
+/// Bytes of JSON text; bytes that are not UTF-8 are an error (all of them
+/// are checked before reading). Strings without escapes are borrowed
+/// directly from the slice with zero copying.
 pub struct SliceRead<'a> {
     b: &'a [u8],
     // 0: before first next_part, 1: active, 2: eof.
@@ -182,16 +191,15 @@ impl<'a> Read<'a> for SliceRead<'a> {
 // How much IoRead asks its reader for at a time.
 const CHUNK: usize = 32 * 1024;
 
-/// The text an [`io::Read`](std::io::Read) gives (serde_json's
-/// `de::IoRead`), read in parts of 32 KB as the parsing goes: only the
-/// part being parsed is in memory, not all the input (a string or number
-/// that spans parts is copied).
+/// The text an [`io::Read`](std::io::Read) gives, read in parts of 32 KB as
+/// the parsing goes: only the part being parsed is in memory, not all the
+/// input (a string or number that spans parts is copied).
 ///
-/// Unlike serde_json's, it reads in large parts, not a byte at a time, so a
-/// slow reader needs no [`BufReader`](std::io::BufReader); but it may read
-/// past the end of the value, so a reader that holds more than JSON (a
-/// network connection with a protocol around it) is better read with
-/// [`StreamDeserializer`] or its JSON taken out first.
+/// It reads in large parts rather than a byte at a time, so a slow reader
+/// needs no [`BufReader`](std::io::BufReader); because it may read past the
+/// end of a value, a reader that holds more than JSON (a network connection
+/// with a protocol around it) is better read with [`StreamDeserializer`] or
+/// its JSON extracted first.
 pub struct IoRead<R> {
     r: R,
     buf: Vec<u8>,
@@ -248,9 +256,8 @@ impl<'de, R: io::Read> Read<'de> for IoRead<R> {
 
 // --- Deserializer -----------------------------------------------------------
 
-/// A JSON deserializer, as serde_json's `Deserializer`: `&mut
-/// Deserializer<R>` implements serde's
-/// [`Deserializer<'de>`](serde::Deserializer).
+/// A JSON deserializer: `&mut Deserializer<R>` implements
+/// [`serde::Deserializer<'de>`](serde::Deserializer).
 ///
 /// [`from_str`](crate::from_str), [`from_slice`](crate::from_slice)
 /// and [`from_reader`](crate::from_reader) read one value with it and
@@ -324,8 +331,8 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
     }
 
-    /// Checks that only whitespace is left of the input (serde_json's
-    /// `Deserializer::end`): to call after the last value.
+    /// Checks that only whitespace is left of the input; call this after the
+    /// last value.
     ///
     /// # Errors
     ///
@@ -609,9 +616,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                 let c = b[j];
                 high |= c;
                 if c == b'"' {
-                    if self.check_utf8
-                        && high >= 0x80
-                        && std::str::from_utf8(&b[start..j]).is_err()
+                    if self.check_utf8 && high >= 0x80 && std::str::from_utf8(&b[start..j]).is_err()
                     {
                         bad_utf8 = true;
                     }
@@ -1048,6 +1053,7 @@ impl<R: io::Read> Deserializer<IoRead<R>> {
     ///
     /// ```
     /// use std::io::Cursor;
+    ///
     /// use json::Deserializer;
     /// use serde::Deserialize;
     ///
@@ -1493,15 +1499,15 @@ impl<'de, 'a, R: Read<'de>> VariantAccess<'de> for Variant<'a, R> {
 
 // --- A sequence of values ---------------------------------------------------
 
-/// The values of type `T` in a JSON text, one after another (serde_json's
-/// `StreamDeserializer`), from [`Deserializer::into_iter`].
+/// The values of type `T` in a JSON text, one after another, from
+/// [`Deserializer::into_iter`].
 ///
 /// The values may be separated by whitespace; one that does not end with
 /// `]`, `}` or `"` (a number, `true`, `false`, `null`) must be followed by
 /// whitespace, the end of the input or the start of another value. Each
 /// item is the next value, or the error reading it (after which the
-/// iterator ends; serde_json's goes on from where a slice's error was).
-/// With an [`IoRead`] it reads the input in parts as it goes.
+/// iterator ends). With an [`IoRead`] it reads the input in parts as it
+/// goes.
 ///
 /// # Examples
 ///
@@ -1515,8 +1521,7 @@ impl<'de, 'a, R: Read<'de>> VariantAccess<'de> for Variant<'a, R> {
 /// assert_eq!(it.next().unwrap().unwrap()["a"].as_i64(), Some(3));
 /// assert!(it.next().is_none());
 ///
-/// let v: Vec<Result<i32, json::Error>> =
-///     Deserializer::from_str("1 2x").into_iter().collect();
+/// let v: Vec<Result<i32, json::Error>> = Deserializer::from_str("1 2x").into_iter().collect();
 /// assert_eq!(v.len(), 2);
 /// assert!(v[1].is_err());
 /// ```
