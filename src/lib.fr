@@ -602,7 +602,7 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
 
     // Hands the text gathered to the writer.
     fn hand(&mut self) -> Result<()> {
-        if self.keep || self.out.len() == 0 {
+        if self.keep || self.out.is_empty() {
             return Ok(());
         }
         let r = self.writer.write_all(self.out.as_slice());
@@ -3092,10 +3092,10 @@ impl Value {
     /// assert!(v.pointer("").is_some());
     /// ```
     pub fn pointer(&self, ptr: &str) -> Option<&Value> {
-        if ptr.len() == 0 {
+        if ptr.is_empty() {
             return Some(self);
         }
-        if !ptr.starts_with("/") {
+        if !ptr.starts_with('/') {
             return None;
         }
         let mut cur = self;

@@ -17,7 +17,7 @@ use std::{
     ops::Deref,
     option::Option::{self, None, Some},
     result::Result::{Err, Ok},
-    string::{String, ToString},
+    string::ToString,
     vec::Vec,
 };
 
@@ -121,7 +121,7 @@ impl<'a> Read<'a> for StrRead<'a> {
 
     fn next_part(&mut self) -> Result<bool> {
         if self.state == 0 {
-            if self.s.len() > 0 {
+            if !self.s.is_empty() {
                 self.state = 1;
                 return Ok(true);
             }
@@ -172,7 +172,7 @@ impl<'a> Read<'a> for SliceRead<'a> {
                     Category::Syntax,
                 ));
             }
-            if self.b.len() > 0 {
+            if !self.b.is_empty() {
                 self.state = 1;
                 return Ok(true);
             }
@@ -230,7 +230,7 @@ impl<'de, R: io::Read> Read<'de> for IoRead<R> {
 
     fn next_part(&mut self) -> Result<bool> {
         self.len = 0;
-        if self.buf.len() == 0 {
+        if self.buf.is_empty() {
             self.buf.resize(CHUNK, 0);
         }
         loop {
@@ -816,7 +816,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                 return self.fail("invalid number");
             }
         }
-        if self.scratch.len() == 0 {
+        if self.scratch.is_empty() {
             let b = self.read.slice();
             Ok(unsafe { std::str::from_utf8_unchecked(&b[self.tok..self.i]) })
         } else {
