@@ -2,7 +2,12 @@
 // from_slice, from_reader, end), StreamDeserializer, and from_reader
 // reading its input in parts as it parses (values over the parts'
 // boundaries, errors' lines and columns, reader errors).
-use std::{collections::BTreeMap, fmt::Debug, io::{self, Cursor, Read}};
+use std::{
+    collections::BTreeMap,
+    fmt::Debug,
+    io::{self, Cursor, Read},
+};
+
 use json::{self, Category, Deserializer, Error, IoRead, StreamDeserializer, Value};
 use serde::{Deserialize, DeserializeOwned, Serialize};
 
@@ -17,7 +22,13 @@ struct Parts {
 }
 
 fn parts(s: &str, n: usize) -> Parts {
-    Parts { b: s.as_bytes().to_vec(), i: 0, n, calls: 0, interrupt: false }
+    Parts {
+        b: s.as_bytes().to_vec(),
+        i: 0,
+        n,
+        calls: 0,
+        interrupt: false,
+    }
 }
 
 impl Read for Parts {
@@ -125,7 +136,9 @@ fn the_three_agree() {
     assert_eq!(r.ids.get(&12), Some(&false));
     assert_eq!(r.big, i128::MIN);
 
-    let k: Vec<Kind> = all_ways("[\"Plain\", {\"Tagged\": \"t\"}, {\"Pair\": [1, -2]}, {\"Plain\": null}]").unwrap();
+    let k: Vec<Kind> =
+        all_ways("[\"Plain\", {\"Tagged\": \"t\"}, {\"Pair\": [1, -2]}, {\"Plain\": null}]")
+            .unwrap();
     assert_eq!(k, [Kind::Plain, Kind::Tagged("t".to_string()), Kind::Pair(1, -2), Kind::Plain]);
     let v: Value = all_ways("[1, -1, 1.5, \"s\", [], {}, {\"a\": [true, null]}]").unwrap();
     assert_eq!(v.to_string(), "[1,-1,1.5,\"s\",[],{},{\"a\":[true,null]}]");
@@ -140,18 +153,90 @@ fn the_three_agree() {
 #[test]
 fn errors_agree_with_line_and_column() {
     let cases = [
-        ("[1, 2", "json: expected ']' at offset 5", 1, 6, Category::Eof),
-        ("tru", "json: expected a value at offset 0", 1, 1, Category::Syntax),
-        ("[\n  1,\n  x]", "json: expected a value at offset 9", 3, 3, Category::Syntax),
-        ("[{\"a\" 1}]", "json: expected ':' at offset 6", 1, 7, Category::Syntax),
-        ("[1,\n\n 2.]", "json: invalid number at offset 8", 3, 4, Category::Syntax),
-        ("\"ab\\u12x4\"", "json: invalid \\u escape at offset 5", 1, 6, Category::Syntax),
-        ("\"ab\\u12", "json: short \\u escape at offset 5", 1, 6, Category::Syntax),
-        ("\"\\ud800x\"", "json: invalid \\u escape at offset 7", 1, 8, Category::Syntax),
-        ("\"a\nb\"", "json: control character in string at offset 3", 2, 1, Category::Syntax),
-        ("\"abc", "json: unterminated string at offset 4", 1, 5, Category::Eof),
-        ("[1, 2] 3", "json: trailing characters at offset 7", 1, 8, Category::Syntax),
-        ("", "json: unexpected end of input at offset 0", 1, 1, Category::Eof),
+        (
+            "[1, 2",
+            "json: expected ']' at offset 5",
+            1,
+            6,
+            Category::Eof,
+        ),
+        (
+            "tru",
+            "json: expected a value at offset 0",
+            1,
+            1,
+            Category::Syntax,
+        ),
+        (
+            "[\n  1,\n  x]",
+            "json: expected a value at offset 9",
+            3,
+            3,
+            Category::Syntax,
+        ),
+        (
+            "[{\"a\" 1}]",
+            "json: expected ':' at offset 6",
+            1,
+            7,
+            Category::Syntax,
+        ),
+        (
+            "[1,\n\n 2.]",
+            "json: invalid number at offset 8",
+            3,
+            4,
+            Category::Syntax,
+        ),
+        (
+            "\"ab\\u12x4\"",
+            "json: invalid \\u escape at offset 5",
+            1,
+            6,
+            Category::Syntax,
+        ),
+        (
+            "\"ab\\u12",
+            "json: short \\u escape at offset 5",
+            1,
+            6,
+            Category::Syntax,
+        ),
+        (
+            "\"\\ud800x\"",
+            "json: invalid \\u escape at offset 7",
+            1,
+            8,
+            Category::Syntax,
+        ),
+        (
+            "\"a\nb\"",
+            "json: control character in string at offset 3",
+            2,
+            1,
+            Category::Syntax,
+        ),
+        (
+            "\"abc",
+            "json: unterminated string at offset 4",
+            1,
+            5,
+            Category::Eof,
+        ),
+        (
+            "[1, 2] 3",
+            "json: trailing characters at offset 7",
+            1,
+            8,
+            Category::Syntax,
+        ),
+        (
+            "",
+            "json: unexpected end of input at offset 0",
+            1,
+            1,
+            Category::Eof,
+        ),
     ];
     for c in cases.iter() {
         let e = all_ways::<Value>(c.0).unwrap_err();
@@ -220,14 +305,19 @@ fn stream_deserializer() {
         assert_eq!(Value::Array(all).to_string(), "[1,2,[3],{\"a\":4}]");
         n += 2;
     }
-    let ks: Vec<Kind> = StreamDeserializer::new(IoRead::new(parts("\"Plain\"{\"Pair\":[1,2]}\n{\"Tagged\":\"\"}", 2)))
-        .map(|r: Result<Kind, Error>| r.unwrap())
-        .collect();
+    let ks: Vec<Kind> = StreamDeserializer::new(IoRead::new(parts(
+        "\"Plain\"{\"Pair\":[1,2]}\n{\"Tagged\":\"\"}",
+        2,
+    )))
+    .map(|r: Result<Kind, Error>| r.unwrap())
+    .collect();
     assert_eq!(ks, [Kind::Plain, Kind::Pair(1, 2), Kind::Tagged("".to_string())]);
 
     // Values that do not end with a delimiter need one or whitespace after
     // them; an error ends the stream.
-    let r: Vec<Result<Value, Error>> = Deserializer::from_str("[1][2]true 3x 4").into_iter().collect();
+    let r: Vec<Result<Value, Error>> = Deserializer::from_str("[1][2]true 3x 4")
+        .into_iter()
+        .collect();
     assert_eq!(r.len(), 4);
     assert_eq!(r[2].as_ref().unwrap(), &Value::Bool(true));
     assert_eq!(r[3].as_ref().unwrap_err().to_string(), "json: trailing characters at offset 12");
@@ -252,7 +342,10 @@ fn big_text(n: usize) -> String {
             name.push_str("ab\\\"é\\u00e9");
             j += 1;
         }
-        s.push_str(format!("{{\"id\": {}, \"name\": \"{}\", \"score\": {}.25e-1, \"tags\": [\"t{}\", \"{}\"], \"kind\": \"Plain\", \"parent\": {}, \"ids\": {{\"{}\": true}}, \"big\": -{}{}{}}}", i * 7919, name, i, i, i % 3, i as i64 - 5, i, i + 1, i, i).as_str());
+        let _ = std::fmt::write(
+            &mut s,
+            format_args!("{{\"id\": {}, \"name\": \"{}\", \"score\": {}.25e-1, \"tags\": [\"t{}\", \"{}\"], \"kind\": \"Plain\", \"parent\": {}, \"ids\": {{\"{}\": true}}, \"big\": -{}{}{}}}", i * 7919, name, i, i, i % 3, i as i64 - 5, i, i + 1, i, i),
+        );
     }
     s.push(']');
     s
@@ -283,7 +376,11 @@ fn values_over_part_boundaries() {
     let mut t = json::to_string_pretty(&v).unwrap();
     t.push_str("\n\n    x");
     let e = json::from_reader::<_, Value>(Cursor::new(t.as_bytes().to_vec())).unwrap_err();
-    same_error(&e, &json::from_str::<Value>(t.as_str()).unwrap_err(), "pretty");
+    same_error(
+        &e,
+        &json::from_str::<Value>(t.as_str()).unwrap_err(),
+        "pretty",
+    );
     assert_eq!(e.column(), 5);
     let lines = t.split('\n').count();
     assert_eq!(e.line(), lines);
@@ -291,21 +388,46 @@ fn values_over_part_boundaries() {
 
 #[test]
 fn reader_errors() {
-    let e = json::from_reader::<_, Vec<i32>>(Failing { b: b"[1, 2".to_vec(), done: false }).unwrap_err();
+    let e = json::from_reader::<_, Vec<i32>>(Failing {
+        b: b"[1, 2".to_vec(),
+        done: false,
+    })
+    .unwrap_err();
     assert!(e.is_io());
     assert_eq!(e.io_error_kind(), Some(io::ErrorKind::ConnectionReset));
-    let e = json::from_reader::<_, Vec<i32>>(Failing { b: b"[1, 2]".to_vec(), done: false }).unwrap_err();
+    let e = json::from_reader::<_, Vec<i32>>(Failing {
+        b: b"[1, 2]".to_vec(),
+        done: false,
+    })
+    .unwrap_err();
     assert!(e.is_io());
-    let r: Vec<Result<i32, Error>> = Deserializer::from_reader(Failing { b: b"1 2 ".to_vec(), done: false }).into_iter().collect();
+    let r: Vec<Result<i32, Error>> = Deserializer::from_reader(Failing {
+        b: b"1 2 ".to_vec(),
+        done: false,
+    })
+    .into_iter()
+    .collect();
     assert_eq!(r.len(), 3);
     assert!(r[2].as_ref().unwrap_err().is_io());
 
     // A reader's strings are checked to be UTF-8.
-    let bad = Parts { b: b"[\"ok\", \"a\xff\xfeb\"]".to_vec(), i: 0, n: 3, calls: 0, interrupt: false };
+    let bad = Parts {
+        b: b"[\"ok\", \"a\xff\xfeb\"]".to_vec(),
+        i: 0,
+        n: 3,
+        calls: 0,
+        interrupt: false,
+    };
     let e = json::from_reader::<_, Vec<String>>(bad).unwrap_err();
     assert_eq!(e.to_string(), "json: invalid UTF-8 at offset 7");
     assert!(e.is_syntax());
-    let bad = Parts { b: b"[\"\\n\xc3\"]".to_vec(), i: 0, n: 1, calls: 0, interrupt: false };
+    let bad = Parts {
+        b: b"[\"\\n\xc3\"]".to_vec(),
+        i: 0,
+        n: 1,
+        calls: 0,
+        interrupt: false,
+    };
     assert!(json::from_reader::<_, Vec<String>>(bad).unwrap_err().is_syntax());
     assert!(json::from_slice::<String>(b"\"\xff\"").unwrap_err().is_syntax());
 }

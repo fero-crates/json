@@ -1,8 +1,9 @@
 // json::Value as serde_json's: a Deserializer (from_value, and &Value
-// leaving the value as it is), to_value through ValueSerializer, From,
+// leaving the value as it is), to_value, From,
 // Index and IndexMut, get/get_mut by key or position.
 use std::collections::{BTreeMap, HashMap};
-use json::{self, Number, Value, ValueSerializer};
+
+use json::{self, Number, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -125,7 +126,8 @@ fn round_trips() {
     assert_eq!(o, None);
     let o: Option<Shape> = json::from_value(Value::from("Empty")).unwrap();
     assert_eq!(o, Some(Shape::Empty));
-    let m: HashMap<String, Vec<Option<i32>>> = json::from_value(json::from_str("{\"a\": [1, null], \"b\": []}").unwrap()).unwrap();
+    let m: HashMap<String, Vec<Option<i32>>> =
+        json::from_value(json::from_str("{\"a\": [1, null], \"b\": []}").unwrap()).unwrap();
     assert_eq!(m.get("a"), Some(&vec![Some(1), None]));
     assert_eq!(m.get("b").unwrap().len(), 0);
     let any: Value = json::from_value(v.clone()).unwrap();
@@ -184,7 +186,13 @@ fn index_and_get() {
     w["a"]["b"][0] = Value::from("ten");
     w["new"]["deep"] = Value::from(vec![true]);
     *w.get_mut("s").unwrap() = Value::Null;
-    w.get_mut("a").unwrap().get_mut("b").unwrap().as_array_mut().unwrap().push(Value::from(30));
+    w.get_mut("a")
+        .unwrap()
+        .get_mut("b")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(Value::from(30));
     w.as_object_mut().unwrap().remove("missing");
     assert_eq!(w.to_string(), "{\"a\":{\"b\":[\"ten\",20,30]},\"new\":{\"deep\":[true]},\"s\":null}");
     let mut n = Value::Null;
@@ -217,6 +225,4 @@ fn from_and_accessors() {
     assert_eq!(v.as_null(), None);
     assert_eq!(Value::default(), Value::Null);
     assert_eq!(Number::from_f64(f64::NAN), None);
-    // ValueSerializer directly.
-    assert_eq!(Shape::Line(1, 2).serialize(ValueSerializer).unwrap().to_string(), "{\"Line\":[1,2]}");
 }

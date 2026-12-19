@@ -1790,7 +1790,7 @@ impl<'de> Deserialize<'de> for Value {
 /// order.
 pub type Map<K, V> = BTreeMap<K, V>;
 
-/// Converts a value into a [`Value`] using a [`ValueSerializer`].
+/// Converts a value into a [`Value`].
 ///
 /// The value is as [`from_str`] would read from the JSON text [`to_string`]
 /// writes, without the text: map keys become strings, struct fields an
@@ -2287,23 +2287,12 @@ impl<'de> VariantAccess<'de> for ValueVariantRef<'de> {
 
 // --- Value from Serialize ----------------------------------------------------
 
-/// The [`Serializer`](serde::Serializer) whose output is a [`Value`],
-/// used by [`to_value`].
-///
-/// # Examples
-///
-/// ```
-/// use json::{Value, ValueSerializer};
-/// use serde::Serialize;
-///
-/// let v = Some(vec![1, 2]).serialize(ValueSerializer).unwrap();
-/// assert_eq!(v, Value::from(vec![1, 2]));
-/// ```
-pub struct ValueSerializer;
+// The serde::Serializer whose output is a Value, used by to_value.
+struct ValueSerializer;
 
-/// An array or object being built by a [`ValueSerializer`] (for an enum
-/// variant's content, inside `{"Variant": ...}`).
-pub struct ValueCompound {
+// An array or object being built by a ValueSerializer (for an enum
+// variant's content, inside `{"Variant": ...}`).
+struct ValueCompound {
     items: Vec<Value>,
     map: BTreeMap<String, Value>,
     // A map's key, until its value comes.
@@ -3280,4 +3269,29 @@ pub macro_rules! json {
     ($other:expr) => {
         $crate::to_value(&$other).unwrap()
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::*;
+
+    #[derive(Serialize)]
+    enum Shape {
+        Line(i32, i32),
+    }
+
+    #[test]
+    fn value_serializer_direct() {
+        let v = Some(vec![1, 2]).serialize(ValueSerializer).unwrap();
+        assert_eq!(v, Value::from(vec![1, 2]));
+        assert_eq!(
+            Shape::Line(1, 2)
+                .serialize(ValueSerializer)
+                .unwrap()
+                .to_string(),
+            "{\"Line\":[1,2]}"
+        );
+    }
 }

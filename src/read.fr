@@ -282,7 +282,7 @@ impl<'de, R: io::Read> Read<'de> for IoRead<R> {
 /// de.end().unwrap();
 ///
 /// let mut de = Deserializer::from_str("[1, 2] x");
-/// let v = Vec::<i32>::deserialize(&mut de).unwrap();
+/// let _ = Vec::<i32>::deserialize(&mut de).unwrap();
 /// assert_eq!(de.end().unwrap_err().to_string(), "json: trailing characters at offset 7");
 /// ```
 pub struct Deserializer<R> {
