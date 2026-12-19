@@ -1,0 +1,111 @@
+use std::bench::{Bencher, black_box};
+
+use json::Value;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct User {
+    id: u64,
+    name: String,
+    email: String,
+    active: bool,
+    score: f64,
+    tags: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ApiResponse {
+    page: u32,
+    total: u32,
+    users: Vec<User>,
+}
+
+fn sample_small_user() -> User {
+    User {
+        id: 42,
+        name: "Ada Lovelace".to_string(),
+        email: "ada@example.org".to_string(),
+        active: true,
+        score: 98.75,
+        tags: vec![
+            "admin".to_string(),
+            "compiler".to_string(),
+            "fero".to_string(),
+        ],
+    }
+}
+
+fn sample_medium_response(count: usize) -> ApiResponse {
+    let mut users = Vec::with_capacity(count);
+    for i in 0..count {
+        users.push(User {
+            id: (i as u64) + 1000,
+            name: format!("User Number {}", i),
+            email: format!("user{}@example.org", i),
+            active: i % 3 != 0,
+            score: 50.0 + ((i % 50) as f64) * 0.95,
+            tags: vec![
+                "member".to_string(),
+                format!("group-{}", i % 8),
+                "verified".to_string(),
+            ],
+        });
+    }
+    ApiResponse {
+        page: 1,
+        total: count as u32,
+        users,
+    }
+}
+
+#[bench]
+fn bench_parse_struct_small(b: &mut Bencher) {
+    let text = json::to_string(&sample_small_user()).unwrap();
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let user: User = json::from_str(black_box(text.as_str())).unwrap();
+        black_box(user.id)
+    });
+}
+
+#[bench]
+fn bench_serialize_struct_small(b: &mut Bencher) {
+    let user = sample_small_user();
+    let sample = json::to_string(&user).unwrap();
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = json::to_string(black_box(&user)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn bench_parse_struct_medium(b: &mut Bencher) {
+    let text = json::to_string(&sample_medium_response(100)).unwrap();
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let resp: ApiResponse = json::from_str(black_box(text.as_str())).unwrap();
+        black_box(resp.users.len())
+    });
+}
+
+#[bench]
+fn bench_serialize_struct_medium(b: &mut Bencher) {
+    let resp = sample_medium_response(100);
+    let sample = json::to_string(&resp).unwrap();
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = json::to_string(black_box(&resp)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn bench_parse_value_medium(b: &mut Bencher) {
+    let text = json::to_string(&sample_medium_response(100)).unwrap();
+    b.set_bytes(text.len() as u64);
+    b.iter(|| {
+        let val: Value = json::from_str(black_box(text.as_str())).unwrap();
+        black_box(val)
+    });
+}
