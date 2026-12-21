@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! JSON serialization and deserialization.
 //!
 //! Values of types that implement [`Serialize`](serde::Serialize)
@@ -19,16 +20,13 @@
 //!
 //! The types map to JSON as in serde's data model:
 //!
-//! - `bool`, integers and floats are JSON booleans and numbers (NaN and the
-//!   infinities are written as `null`); `char`, `String` and `&str` are
-//!   strings.
-//! - Structs are objects (unknown fields are skipped, a missing one is an error
-//!   unless it is an `Option` or `#[serde(default)]`); tuple structs, tuples,
-//!   arrays and `Vec`s are arrays; a one-field tuple struct is its field; `()`
-//!   and unit structs are `null`.
-//! - `Option` is `null` or its value; other enums are `"Variant"` (no fields)
-//!   or `{"Variant": payload}`, the payload being the field, an array of the
-//!   fields, or an object of them.
+//! - `bool`, integers and floats are JSON booleans and numbers (NaN and the infinities are written
+//!   as `null`); `char`, `String` and `&str` are strings.
+//! - Structs are objects (unknown fields are skipped, a missing one is an error unless it is an
+//!   `Option` or `#[serde(default)]`); tuple structs, tuples, arrays and `Vec`s are arrays; a
+//!   one-field tuple struct is its field; `()` and unit structs are `null`.
+//! - `Option` is `null` or its value; other enums are `"Variant"` (no fields) or `{"Variant":
+//!   payload}`, the payload being the field, an array of the fields, or an object of them.
 //! - Maps with string or integer keys are objects.
 //!
 //! # Examples
@@ -1418,9 +1416,9 @@ pub enum Value {
 /// use json::{self, Number, Value};
 ///
 /// let v: Vec<Value> = json::from_str("[7, -7, 0.5]").unwrap();
-/// assert_eq!(&v[0], &Value::Number(Number::PosInt(7)));
-/// assert_eq!(&v[1], &Value::Number(Number::NegInt(-7)));
-/// assert_eq!(&v[2], &Value::Number(Number::Float(0.5)));
+/// assert_eq!(v[0], Value::Number(Number::PosInt(7)));
+/// assert_eq!(v[1], Value::Number(Number::NegInt(-7)));
+/// assert_eq!(v[2], Value::Number(Number::Float(0.5)));
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum Number {
@@ -2734,10 +2732,7 @@ impl From<BTreeMap<String, Value>> for Value {
 impl<T: Into<Value>> From<Option<T>> for Value {
     /// The value, or `null` for `None`.
     fn from(o: Option<T>) -> Value {
-        match o {
-            Some(x) => x.into(),
-            None => Value::Null,
-        }
+        o.map_or(Value::Null, |x| x.into())
     }
 }
 
@@ -2759,10 +2754,7 @@ impl<'a> std::ops::Index<&'a str> for Value {
     /// assert!(v["missing"]["x"].is_null());
     /// ```
     fn index(&self, key: &'a str) -> &Value {
-        match self.get(key) {
-            Some(v) => v,
-            None => &NULL,
-        }
+        self.get(key).unwrap_or(&NULL)
     }
 }
 
@@ -3076,7 +3068,8 @@ impl Value {
     /// use json::{self, Value};
     ///
     /// let v: Value = json::from_str("{\"a/b\": [1, {\"c\": true}]}").unwrap();
-    /// assert_eq!(v.pointer("/a~1b/1/c"), Some(&Value::Bool(true)));
+    /// let expected = Value::Bool(true);
+    /// assert_eq!(v.pointer("/a~1b/1/c"), Some(&expected));
     /// assert!(v.pointer("/a~1b/5").is_none());
     /// assert!(v.pointer("").is_some());
     /// ```
@@ -3105,6 +3098,7 @@ impl Value {
         Some(cur)
     }
 
+    /// Returns `true` if the value is a boolean.
     pub fn is_boolean(&self) -> bool {
         match self {
             Value::Bool(_) => true,
@@ -3112,6 +3106,7 @@ impl Value {
         }
     }
 
+    /// Returns `true` if the value is a number.
     pub fn is_number(&self) -> bool {
         match self {
             Value::Number(_) => true,
@@ -3119,6 +3114,7 @@ impl Value {
         }
     }
 
+    /// Returns `true` if the value is a string.
     pub fn is_string(&self) -> bool {
         match self {
             Value::String(_) => true,
@@ -3126,6 +3122,7 @@ impl Value {
         }
     }
 
+    /// Returns `true` if the value is an array.
     pub fn is_array(&self) -> bool {
         match self {
             Value::Array(_) => true,
@@ -3133,6 +3130,7 @@ impl Value {
         }
     }
 
+    /// Returns `true` if the value is an object.
     pub fn is_object(&self) -> bool {
         match self {
             Value::Object(_) => true,

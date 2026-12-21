@@ -108,7 +108,8 @@ fn round_trips() {
     }
     // Map keys are strings, read back as the key type.
     assert_eq!(v["by_id"]["10"].as_str(), Some("ten"));
-    assert_eq!(&v["by_neg"]["-3"], &Value::Bool(true));
+    let expected_bool = Value::Bool(true);
+    assert_eq!(&v["by_neg"]["-3"], &expected_bool);
     assert_eq!(v["flags"]["true"].as_u64(), Some(1));
     assert_eq!(v["by_name"]["c"]["Circle"].as_f64(), Some(1.5));
     // Option, unit, bytes, the rest.
