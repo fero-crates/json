@@ -2563,13 +2563,10 @@ impl SerializeMap for ValueCompound {
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        let k = match self.key.take() {
-            Some(k) => k,
-            None => {
-                return Err(<Error as ser::Error>::custom(
-                    "serialize_value before serialize_key",
-                ));
-            }
+        let Some(k) = self.key.take() else {
+            return Err(<Error as ser::Error>::custom(
+                "serialize_value before serialize_key",
+            ));
         };
         self.map.insert(k, value.serialize(ValueSerializer)?);
         Ok(())

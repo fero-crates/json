@@ -710,9 +710,8 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                         }
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     }
-                    let ch = match char::from_u32(cp) {
-                        Some(x) => x,
-                        None => return self.fail("invalid \\u escape"),
+                    let Some(ch) = char::from_u32(cp) else {
+                        return self.fail("invalid \\u escape");
                     };
                     let mut buf = [0u8; 4];
                     self.scratch
