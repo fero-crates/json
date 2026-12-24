@@ -1,7 +1,7 @@
 //! The reading side of JSON deserialization: a [`Deserializer`] reads JSON
 //! text from a [`Read`] — the text of a `&str`
 //! ([`StrRead`]), bytes ([`SliceRead`]) or an
-//! [`io::Read`](std::io::Read) read in chunks as the parsing goes
+//! `std::io::Read` read in chunks as the parsing goes
 //! ([`IoRead`]) — and a [`StreamDeserializer`] reads a sequence of values
 //! from it.
 //!
@@ -62,7 +62,7 @@ impl<'de, 's> Deref for Reference<'de, 's> {
 
 /// Where a [`Deserializer`] reads its text from: [`StrRead`] for a
 /// `&'de str`, [`SliceRead`] for `&'de [u8]`, [`IoRead`] for an
-/// [`io::Read`](std::io::Read).
+/// `std::io::Read`.
 ///
 /// The input comes in parts (a `&str` or a slice is one part); the
 /// deserializer is done with a part when it asks for the next, and copies
@@ -191,12 +191,12 @@ impl<'a> Read<'a> for SliceRead<'a> {
 // How much IoRead asks its reader for at a time.
 const CHUNK: usize = 32 * 1024;
 
-/// The text an [`io::Read`](std::io::Read) gives, read in parts of 32 KB as
+/// The text an `std::io::Read` gives, read in parts of 32 KB as
 /// the parsing goes: only the part being parsed is in memory, not all the
 /// input (a string or number that spans parts is copied).
 ///
 /// It reads in large parts rather than a byte at a time, so a slow reader
-/// needs no [`BufReader`](std::io::BufReader); because it may read past the
+/// needs no `std::io::BufReader`; because it may read past the
 /// end of a value, a reader that holds more than JSON (a network connection
 /// with a protocol around it) is better read with [`StreamDeserializer`] or
 /// its JSON extracted first.
@@ -257,7 +257,7 @@ impl<'de, R: io::Read> Read<'de> for IoRead<R> {
 // --- Deserializer -----------------------------------------------------------
 
 /// A JSON deserializer: `&mut Deserializer<R>` implements
-/// [`serde::Deserializer<'de>`](serde::Deserializer).
+/// `serde::Deserializer<'de>`.
 ///
 /// [`from_str`](crate::from_str), [`from_slice`](crate::from_slice)
 /// and [`from_reader`](crate::from_reader) read one value with it and

@@ -1,15 +1,15 @@
 #![deny(missing_docs)]
 //! JSON serialization and deserialization.
 //!
-//! Values of types that implement [`Serialize`](serde::Serialize)
-//! and [`Deserialize`](serde::Deserialize) (usually through
+//! Values of types that implement `serde::Serialize`
+//! and `serde::Deserialize` (usually through
 //! `#[derive(Serialize, Deserialize)]`) are written with [`to_string`] or
 //! [`to_string_pretty`] (bytes: [`to_vec`], a writer: [`to_writer`]) and
 //! read with [`from_str`] (bytes: [`from_slice`], a reader:
 //! [`from_reader`], which parses as it reads). A [`Deserializer`] reads
 //! values one at a time from any of them (a sequence of values with a
 //! [`StreamDeserializer`]), and a [`Serializer`] writes values into any
-//! [`io::Write`](std::io::Write) as it goes (with a [`PrettyFormatter`]
+//! `std::io::Write` as it goes (with a [`PrettyFormatter`]
 //! for indented text). [`Value`] holds any JSON when its shape is not known
 //! in advance; [`to_value`] and [`from_value`] convert between it and
 //! other types without going through text.
@@ -471,7 +471,7 @@ pub fn to_vec_pretty<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
 ///
 /// The text goes to the writer as it is made, in pieces of about 32 KB (it
 /// is not made whole first), so a writer that is slow to write to needs no
-/// [`BufWriter`](std::io::BufWriter) around it.
+/// `std::io::BufWriter` around it.
 ///
 /// # Errors
 ///
@@ -504,12 +504,12 @@ pub fn to_writer_pretty<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -
 /// Writes values as JSON text into a writer.
 ///
 /// `&mut Serializer<W, F>` implements
-/// [`serde::Serializer`](serde::Serializer): `x.serialize(&mut ser)` writes
+/// `serde::Serializer`: `x.serialize(&mut ser)` writes
 /// `x`, and several values can be written one after another. The text is
 /// gathered in a buffer of its own and handed to the writer whenever about
 /// 32 KB have gathered and when a value is complete, so a writer that is
 /// slow to write to (a file, a socket) needs no
-/// [`BufWriter`](std::io::BufWriter) around it. The formatter `F` places the
+/// `std::io::BufWriter` around it. The formatter `F` places the
 /// whitespace: [`CompactFormatter`] (none, the default) or
 /// [`PrettyFormatter`].
 ///
@@ -864,7 +864,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
 /// An array or object being written by a [`Serializer`].
 ///
 /// It implements `SerializeSeq`, `SerializeMap`, `SerializeStruct` and the
-/// other compound serializers of [`serde::ser`]; `end` writes the
+/// other compound serializers of `serde::ser`; `end` writes the
 /// closing `]` or `}` (for an enum variant's content, also the `}` of the
 /// `{"Variant": ...}` around it).
 pub struct Compound<'a, W, F> {
@@ -1829,7 +1829,7 @@ pub fn to_value<T: Serialize + ?Sized>(x: &T) -> Result<Value> {
 }
 
 /// Reads a `T` from a [`Value`]: the value acts as the
-/// [`Deserializer`](serde::Deserializer).
+/// `serde::Deserializer`.
 ///
 /// # Errors
 ///
@@ -1906,7 +1906,7 @@ fn invalid_length(len: usize, what: &str) -> Error {
 
 // --- Value as a Deserializer -------------------------------------------------
 
-/// A `Value` is a [`Deserializer`](serde::Deserializer): [`from_value`]
+/// A `Value` is a `serde::Deserializer`: [`from_value`]
 /// reads any `T: DeserializeOwned` from one, taking its strings without
 /// copying them. `&'de Value` is one too, leaving the value as it is and
 /// borrowing its strings for `'de`.
@@ -3144,7 +3144,7 @@ impl Value {
 /// Construct a [`Value`] from a JSON literal.
 ///
 /// Variables and arbitrary expressions implementing
-/// [`Serialize`](serde::Serialize) can be interpolated directly, and
+/// `serde::Serialize` can be interpolated directly, and
 /// computed object keys can be written in parentheses: `(key_expr): value`.
 ///
 /// # Examples

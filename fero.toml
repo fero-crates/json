@@ -1,6 +1,6 @@
 [package]
 name = "json"
-version = "0.1.6"
+version = "0.1.7"
 description = "JSON parser, serializer, streaming reader/writer, and Value DOM"
 license = "MIT"
 repository = "https://github.com/fero-crates/json"
@@ -9,4 +9,4 @@ categories = ["encoding", "parser-implementations"]
 keywords = ["json", "serde", "parser", "serialization"]
 
 [dependencies]
-serde = "0.1.5"
+serde = "0.1.6"
