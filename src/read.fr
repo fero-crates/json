@@ -61,6 +61,11 @@ impl<'de, 's> Deref for Reference<'de, 's> {
 
 // --- Where the text comes from ----------------------------------------------
 
+mod sealed {
+    /// Marker trait sealing `Read` to crate-defined readers.
+    pub(super) trait Sealed {}
+}
+
 /// Where a [`Deserializer`] reads its text from: [`StrRead`] for a
 /// `&'de str`, [`SliceRead`] for `&'de [u8]`, [`IoRead`] for an
 /// `std::io::Read`.
@@ -69,7 +74,9 @@ impl<'de, 's> Deref for Reference<'de, 's> {
 /// deserializer is done with a part when it asks for the next, and copies
 /// what it still needs of it (a string or number that goes on in the next
 /// part).
-pub trait Read<'de> {
+///
+/// This trait is sealed and cannot be implemented outside this crate.
+pub trait Read<'de>: sealed::Sealed {
     /// The current chunk of input bytes (empty before the first `next_part`
     /// call or at EOF).
     fn slice(&self) -> &[u8];
@@ -111,13 +118,15 @@ impl<'a> StrRead<'a> {
     }
 }
 
+impl<'a> sealed::Sealed for StrRead<'a> {}
+
 impl<'a> Read<'a> for StrRead<'a> {
     fn slice(&self) -> &[u8] {
         if self.state == 1 { self.s } else { &b""[..] }
     }
 
     unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'a, 's> {
-        Reference::Borrowed(std::str::from_utf8_unchecked(&self.s[start..end]))
+        Reference::Borrowed(unsafe { std::str::from_utf8_unchecked(&self.s[start..end]) })
     }
 
     fn next_part(&mut self) -> Result<bool> {
@@ -154,13 +163,15 @@ impl<'a> SliceRead<'a> {
     }
 }
 
+impl<'a> sealed::Sealed for SliceRead<'a> {}
+
 impl<'a> Read<'a> for SliceRead<'a> {
     fn slice(&self) -> &[u8] {
         if self.state == 1 { self.b } else { &b""[..] }
     }
 
     unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'a, 's> {
-        Reference::Borrowed(std::str::from_utf8_unchecked(&self.b[start..end]))
+        Reference::Borrowed(unsafe { std::str::from_utf8_unchecked(&self.b[start..end]) })
     }
 
     fn next_part(&mut self) -> Result<bool> {
@@ -218,15 +229,17 @@ impl<R: io::Read> IoRead<R> {
     }
 }
 
+impl<R> sealed::Sealed for IoRead<R> {}
+
 impl<'de, R: io::Read> Read<'de> for IoRead<R> {
     fn slice(&self) -> &[u8] {
         &self.buf.as_slice()[0..self.len]
     }
 
     unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'de, 's> {
-        Reference::Copied(std::str::from_utf8_unchecked(
-            &self.buf.as_slice()[start..end],
-        ))
+        Reference::Copied(unsafe {
+            std::str::from_utf8_unchecked(&self.buf.as_slice()[start..end])
+        })
     }
 
     fn next_part(&mut self) -> Result<bool> {
