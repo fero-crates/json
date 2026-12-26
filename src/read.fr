@@ -22,10 +22,11 @@ use std::{
 };
 
 use serde::de::{
-    self, Deserialize, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+    self, Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
 };
 
-use super::{Category, Error, Result, error};
+use crate::error::{Category, Error, Result, error};
 
 // --- Zero-copy string reference ---------------------------------------------
 
@@ -408,7 +409,8 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             let mut k = 0;
             while k < n {
                 if k + 8 <= n {
-                    let x = unsafe { *(p.add(k) as *const u64) } ^ 0x0a0a_0a0a_0a0a_0a0a;
+                    let x = unsafe { std::ptr::read_unaligned(p.add(k) as *const u64) }
+                        ^ 0x0a0a_0a0a_0a0a_0a0a;
                     let zero = std::intrinsics::wrapping_sub(x, 0x0101_0101_0101_0101)
                         & !x
                         & 0x8080_8080_8080_8080;
@@ -1068,7 +1070,7 @@ impl<R: io::Read> Deserializer<IoRead<R>> {
 
 // One value of type T from de, and then the end of the input (from_str's,
 // from_slice's and from_reader's).
-pub(crate) fn from_trait<'de, R: Read<'de>, T: Deserialize<'de>>(de: Deserializer<R>) -> Result<T> {
+fn from_trait<'de, R: Read<'de>, T: Deserialize<'de>>(de: Deserializer<R>) -> Result<T> {
     let mut d = de;
     let v = match T::deserialize(&mut d) {
         Ok(v) => v,
@@ -1076,6 +1078,97 @@ pub(crate) fn from_trait<'de, R: Read<'de>, T: Deserialize<'de>>(de: Deserialize
     };
     d.end()?;
     Ok(v)
+}
+
+/// Deserializes a value of type `T` from a string of JSON text.
+///
+/// Strings without escape sequences may be borrowed directly from `s` for
+/// zero-copy deserialization into types containing `&'a str` or
+/// `#[serde(borrow)] Cow<'a, str>`.
+///
+/// Whitespace is allowed around the value; anything else after it is an
+/// error. Unknown fields of a struct are skipped (unless the struct has
+/// `#[serde(deny_unknown_fields)]`), and a missing field is an error unless
+/// its type is an `Option` or it has `#[serde(default)]`.
+///
+/// # Errors
+///
+/// Fails if `s` is not valid JSON, if it does not match the shape of `T`
+/// (a string where a number is expected, a missing field, an integer out
+/// of range...), or if there are trailing characters after the value. The
+/// error's message ends with the byte offset where reading stopped.
+///
+/// # Examples
+///
+/// ```
+/// use json;
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize, Debug, PartialEq)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+///     label: Option<String>,
+/// }
+///
+/// let p: Point = json::from_str(" { \"y\": 2, \"x\": 1, \"extra\": [true] } ").unwrap();
+/// assert_eq!(p, Point {
+///         x: 1,
+///         y: 2,
+///         label: None,
+///     });
+///
+/// let v: Vec<f64> = json::from_str("[1, 2.5, -3e2]").unwrap();
+/// assert_eq!(v, vec![1.0, 2.5, -300.0]);
+///
+/// assert!(json::from_str::<Point>("{\"x\": 1}").is_err());
+/// assert!(json::from_str::<i32>("1 2").is_err());
+/// ```
+pub fn from_str<'a, T: Deserialize<'a>>(s: &'a str) -> Result<T> {
+    from_trait(Deserializer::from_str(s))
+}
+
+/// Deserializes a value of type `T` from bytes of JSON text (as
+/// [`from_str`]; bytes that are not UTF-8 are an error). Strings without
+/// escape sequences may be borrowed directly from `v`.
+///
+/// # Examples
+///
+/// ```
+/// use json;
+///
+/// let v: Vec<u8> = json::from_slice(b"[1, 2]").unwrap();
+/// assert_eq!(v, [1, 2]);
+/// assert!(json::from_slice::<String>(b"\"\xff\"").is_err());
+/// ```
+pub fn from_slice<'a, T: Deserialize<'a>>(v: &'a [u8]) -> Result<T> {
+    from_trait(Deserializer::from_slice(v))
+}
+
+/// Deserializes a value of type `T` from the JSON text a reader gives (as
+/// [`from_slice`]), reading it in parts of 32 KB as the parsing goes (an
+/// [`IoRead`]): the input is not all read into memory first. It reads to the
+/// end of the input (only whitespace may follow the value); to read a value
+/// and stop, or a sequence of values, use a [`Deserializer`].
+///
+/// # Errors
+///
+/// As [`from_str`] (a string that is not UTF-8 is an error at its offset),
+/// and an error of the reader's (`is_io()`).
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Cursor;
+///
+/// use json;
+///
+/// let r = Cursor::new(b"{\"a\": 1}".to_vec());
+/// let v: json::Value = json::from_reader(r).unwrap();
+/// assert_eq!(v.get("a").unwrap().as_i64(), Some(1));
+/// ```
+pub fn from_reader<R: io::Read, T: DeserializeOwned>(rdr: R) -> Result<T> {
+    from_trait(Deserializer::from_reader(rdr))
 }
 
 impl<'de, 'a, R: Read<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> {
@@ -1584,5 +1677,48 @@ impl<'de, R: Read<'de>, T: Deserialize<'de>> Iterator for StreamDeserializer<'de
                 Some(Err(self.de.fix(e)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SmallChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl<'a> io::Read for SmallChunkReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let rem = self.data.len() - self.pos;
+            let n = if rem < self.chunk_size {
+                rem
+            } else {
+                self.chunk_size
+            };
+            let n = if n < buf.len() { n } else { buf.len() };
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn count_lines_unaligned_chunks() {
+        // Multi-line JSON fed in odd-sized chunks to exercise count_lines with unaligned offsets.
+        let src = b"[\n  1234567890,\n  \"hello world\",\n  bad\n]";
+        let rdr = SmallChunkReader {
+            data: src,
+            pos: 0,
+            chunk_size: 13,
+        };
+        let err = from_reader::<_, crate::Value>(rdr).unwrap_err();
+        assert_eq!(err.classify(), Category::Syntax);
+        assert_eq!((err.line(), err.column()), (4, 3));
     }
 }

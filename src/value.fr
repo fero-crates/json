@@ -1,0 +1,1897 @@
+//! Dynamic JSON DOM: [`Value`], [`Number`], [`Map`], [`Index`], [`to_value`],
+//! and [`from_value`].
+
+use std::{
+    clone::Clone,
+    cmp::PartialEq,
+    collections::BTreeMap,
+    convert::{From, Into},
+    default::Default,
+    fmt::{self, Display},
+    iter::{ExactSizeIterator, IntoIterator, Iterator},
+    marker::Sized,
+    option::Option::{self, None, Some},
+    panic::panic,
+    result::Result::{self as StdResult, Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use serde::{
+    de::{
+        self, Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess,
+        Unexpected, VariantAccess, Visitor,
+    },
+    ser::{
+        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
+    },
+};
+
+use crate::{
+    error::{Error, Result},
+    read::{MapKey, Reference},
+    ser::{key_error, push_float, push_u64, to_string},
+};
+
+// A variant's name (of a Value), as an identifier.
+struct Name {
+    s: String,
+}
+
+impl<'de> de::Deserializer<'de> for Name {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        v.visit_string(self.s)
+    }
+}
+
+/// Any valid JSON value.
+///
+/// Read JSON into a `Value` with [`from_str`](crate::from_str) when its shape
+/// is not known in advance, and inspect it with [`get`](Value::get) and the
+/// `as_*` and `is_*` methods, or index it (`v["key"]`, `v[0]`: `null` when
+/// there is no such member or element). A `Value` implements `Serialize` and
+/// `Display` (which writes it as compact JSON), so it can also be built by
+/// hand (`From` many types, `v["key"] = ...`) and written; it is also a
+/// `Deserializer`, which [`from_value`] reads other types from. Object
+/// members are kept in a `BTreeMap`, so they are written sorted by key.
+///
+/// # Examples
+///
+/// ```
+/// use json::{self, Value};
+///
+/// let v: Value =
+///     json::from_str("{\"name\": \"Ann\", \"age\": 30, \"tags\": [\"a\", \"b\"]}").unwrap();
+/// assert_eq!(v.get("name").unwrap().as_str(), Some("Ann"));
+/// assert_eq!(v.get("age").unwrap().as_i64(), Some(30));
+/// assert_eq!(v.get("tags").unwrap().as_array().unwrap().len(), 2);
+/// assert!(v.get("missing").is_none());
+///
+/// // Display writes compact JSON, with the keys sorted.
+/// assert_eq!(v.to_string(), "{\"age\":30,\"name\":\"Ann\",\"tags\":[\"a\",\"b\"]}");
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// The JSON `null`.
+    Null,
+    /// A JSON boolean.
+    Bool(bool),
+    /// A JSON number.
+    Number(Number),
+    /// A JSON string.
+    String(String),
+    /// A JSON array.
+    Array(Vec<Value>),
+    /// A JSON object, its members sorted by key.
+    Object(BTreeMap<String, Value>),
+}
+
+/// A JSON number: an integer when the text is one, else a float.
+///
+/// Numbers read from JSON text without a fraction or exponent that fit in a
+/// `u64` or `i64` are [`PosInt`](Number::PosInt) or
+/// [`NegInt`](Number::NegInt); the others are [`Float`](Number::Float).
+///
+/// # Examples
+///
+/// ```
+/// use json::{self, Number, Value};
+///
+/// let v: Vec<Value> = json::from_str("[7, -7, 0.5]").unwrap();
+/// assert_eq!(v[0], Value::Number(Number::PosInt(7)));
+/// assert_eq!(v[1], Value::Number(Number::NegInt(-7)));
+/// assert_eq!(v[2], Value::Number(Number::Float(0.5)));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum Number {
+    /// A non-negative integer.
+    PosInt(u64),
+    /// A negative integer.
+    NegInt(i64),
+    /// A floating-point number.
+    Float(f64),
+}
+
+impl Number {
+    /// Returns the number as an `i64` if it is an integer that fits in one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::Number;
+    ///
+    /// assert_eq!(Number::PosInt(64).as_i64(), Some(64));
+    /// assert_eq!(Number::NegInt(-1).as_i64(), Some(-1));
+    /// assert_eq!(Number::PosInt(u64::MAX).as_i64(), None);
+    /// assert_eq!(Number::Float(1.0).as_i64(), None);
+    /// ```
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Number::PosInt(n) => {
+                if *n <= i64::MAX as u64 {
+                    Some(*n as i64)
+                } else {
+                    None
+                }
+            }
+            Number::NegInt(n) => Some(*n),
+            Number::Float(_) => None,
+        }
+    }
+
+    /// Returns the number as a `u64` if it is a non-negative integer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::Number;
+    ///
+    /// assert_eq!(Number::PosInt(64).as_u64(), Some(64));
+    /// assert_eq!(Number::NegInt(-1).as_u64(), None);
+    /// assert_eq!(Number::Float(1.0).as_u64(), None);
+    /// ```
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Number::PosInt(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Returns the number as an `f64` (an integer converted, possibly
+    /// losing precision). Always returns `Some` (a JSON number is finite).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::Number;
+    ///
+    /// assert_eq!(Number::PosInt(2).as_f64(), Some(2.0));
+    /// assert_eq!(Number::NegInt(-3).as_f64(), Some(-3.0));
+    /// assert_eq!(Number::Float(0.5).as_f64(), Some(0.5));
+    /// ```
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Number::PosInt(n) => Some(*n as f64),
+            Number::NegInt(n) => Some(*n as f64),
+            Number::Float(x) => Some(*x),
+        }
+    }
+
+    /// Whether the number is an integer that fits in an `i64`.
+    pub fn is_i64(&self) -> bool {
+        self.as_i64().is_some()
+    }
+
+    /// Whether the number is a non-negative integer.
+    pub fn is_u64(&self) -> bool {
+        match self {
+            Number::PosInt(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the number is not an integer.
+    pub fn is_f64(&self) -> bool {
+        match self {
+            Number::Float(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The float as a number; `None` for NaN and the infinities, which JSON
+    /// cannot write.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::Number;
+    ///
+    /// assert_eq!(Number::from_f64(0.5), Some(Number::Float(0.5)));
+    /// assert_eq!(Number::from_f64(f64::NAN), None);
+    /// ```
+    pub fn from_f64(x: f64) -> Option<Number> {
+        if x.is_finite() {
+            Some(Number::Float(x))
+        } else {
+            None
+        }
+    }
+
+    // The number to a visitor, as the reader gives it.
+    fn visit<'de, V: Visitor<'de>>(&self, v: V) -> Result<V::Value> {
+        match self {
+            Number::PosInt(n) => v.visit_u64(*n),
+            Number::NegInt(n) => v.visit_i64(*n),
+            Number::Float(x) => v.visit_f64(*x),
+        }
+    }
+}
+
+impl Display for Number {
+    /// The number as JSON writes it.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut out: Vec<u8> = Vec::new();
+        match self {
+            Number::PosInt(n) => push_u64(&mut out, *n),
+            Number::NegInt(n) => {
+                out.push(b'-');
+                push_u64(&mut out, n.unsigned_abs());
+            }
+            Number::Float(x) => push_float(&mut out, *x, 0),
+        }
+        f.write_str(unsafe { std::str::from_utf8_unchecked(out.as_slice()) })
+    }
+}
+
+impl Default for Value {
+    /// `null`.
+    fn default() -> Value {
+        Value::Null
+    }
+}
+
+impl std::str::FromStr for Value {
+    type Err = Error;
+
+    /// Reads JSON text (as [`from_str`](crate::from_str)).
+    fn from_str(s: &str) -> Result<Value> {
+        crate::from_str(s)
+    }
+}
+
+// RFC 6901 Section 4 array index: "0" or [1-9][0-9]* (no leading zeros or signs).
+fn parse_array_index(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    if b.len() > 1 && b[0] == b'0' {
+        return None;
+    }
+    for c in b.iter() {
+        if *c < b'0' || *c > b'9' {
+            return None;
+        }
+    }
+    s.parse::<usize>().ok()
+}
+
+impl Value {
+    /// Returns `true` if the value is `null`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("{\"a\": null, \"b\": false}").unwrap();
+    /// assert!(v.get("a").unwrap().is_null());
+    /// assert!(!v.get("b").unwrap().is_null());
+    /// ```
+    pub fn is_null(&self) -> bool {
+        match self {
+            Value::Null => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the boolean if the value is one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::Value;
+    ///
+    /// assert_eq!(Value::Bool(true).as_bool(), Some(true));
+    /// assert_eq!(Value::Null.as_bool(), None);
+    /// ```
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns the number as an `i64` if the value is an integer that fits
+    /// in one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("[-5, 1.5, \"7\"]").unwrap();
+    /// let a = v.as_array().unwrap();
+    /// assert_eq!(a[0].as_i64(), Some(-5));
+    /// assert_eq!(a[1].as_i64(), None);
+    /// assert_eq!(a[2].as_i64(), None);
+    /// ```
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Number(n) => n.as_i64(),
+            _ => None,
+        }
+    }
+
+    /// Returns the number as a `u64` if the value is a non-negative
+    /// integer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("[18446744073709551615, -1]").unwrap();
+    /// let a = v.as_array().unwrap();
+    /// assert_eq!(a[0].as_u64(), Some(u64::MAX));
+    /// assert_eq!(a[1].as_u64(), None);
+    /// ```
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Number(n) => n.as_u64(),
+            _ => None,
+        }
+    }
+
+    /// Returns the number as an `f64` if the value is a number (integers
+    /// are converted).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("[2, 0.25, null]").unwrap();
+    /// let a = v.as_array().unwrap();
+    /// assert_eq!(a[0].as_f64(), Some(2.0));
+    /// assert_eq!(a[1].as_f64(), Some(0.25));
+    /// assert_eq!(a[2].as_f64(), None);
+    /// ```
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        }
+    }
+
+    /// Returns the string if the value is one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("{\"s\": \"hi\", \"n\": 1}").unwrap();
+    /// assert_eq!(v.get("s").unwrap().as_str(), Some("hi"));
+    /// assert_eq!(v.get("n").unwrap().as_str(), None);
+    /// ```
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the elements if the value is an array.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("[1, \"two\", [3]]").unwrap();
+    /// let a = v.as_array().unwrap();
+    /// assert_eq!(a.len(), 3);
+    /// assert_eq!(a[1].as_str(), Some("two"));
+    /// assert!(Value::Null.as_array().is_none());
+    /// ```
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Returns the members if the value is an object.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("{\"b\": 2, \"a\": 1}").unwrap();
+    /// let o = v.as_object().unwrap();
+    /// assert_eq!(o.len(), 2);
+    /// assert_eq!(o.get("a").unwrap().as_i64(), Some(1));
+    /// ```
+    pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
+        match self {
+            Value::Object(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// Returns the member of an object a key (`&str`, `String`) names, or
+    /// the element of an array at a position (`usize`): see [`Index`].
+    ///
+    /// Returns `None` if the value is not an object (an array) or has no such
+    /// member (element). `v["key"]` and `v[i]` give `null` instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("{\"user\": {\"id\": 7, \"tags\": [\"a\"]}}").unwrap();
+    /// assert_eq!(v.get("user").unwrap().get("id").unwrap().as_u64(), Some(7));
+    /// assert_eq!(v.get("user")
+    ///         .unwrap()
+    ///         .get("tags")
+    ///         .unwrap()
+    ///         .get(0)
+    ///         .unwrap()
+    ///         .as_str(), Some("a"));
+    /// assert!(v.get("id").is_none());
+    /// assert!(v.get(0).is_none());
+    /// assert!(Value::Bool(true).get("user").is_none());
+    /// ```
+    pub fn get<I: Index>(&self, index: I) -> Option<&Value> {
+        index.index_into(self)
+    }
+
+    /// The member or element `index` leads to, to change: see
+    /// [`get`](Value::get).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let mut v: Value = json::from_str("{\"a\": [1, 2]}").unwrap();
+    /// *v.get_mut("a").unwrap().get_mut(1).unwrap() = Value::from("two");
+    /// assert_eq!(v.to_string(), "{\"a\":[1,\"two\"]}");
+    /// ```
+    pub fn get_mut<I: Index>(&mut self, index: I) -> Option<&mut Value> {
+        index.index_into_mut(self)
+    }
+
+    /// The elements if the value is an array, to change.
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
+        match self {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The members if the value is an object, to change.
+    pub fn as_object_mut(&mut self) -> Option<&mut BTreeMap<String, Value>> {
+        match self {
+            Value::Object(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// The number, if the value is one.
+    pub fn as_number(&self) -> Option<&Number> {
+        match self {
+            Value::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// `Some(())` if the value is `null`.
+    pub fn as_null(&self) -> Option<()> {
+        match self {
+            Value::Null => Some(()),
+            _ => None,
+        }
+    }
+
+    /// Whether the value is an integer that fits in an `i64`.
+    pub fn is_i64(&self) -> bool {
+        match self {
+            Value::Number(n) => n.is_i64(),
+            _ => false,
+        }
+    }
+
+    /// Whether the value is a non-negative integer.
+    pub fn is_u64(&self) -> bool {
+        match self {
+            Value::Number(n) => n.is_u64(),
+            _ => false,
+        }
+    }
+
+    /// Whether the value is a number that is not an integer.
+    pub fn is_f64(&self) -> bool {
+        match self {
+            Value::Number(n) => n.is_f64(),
+            _ => false,
+        }
+    }
+
+    /// The value a JSON Pointer (RFC 6901: "/a/0/b", `~1` for `/` and `~0`
+    /// for `~` in a key) leads to; "" is the value itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("{\"a/b\": [1, {\"c\": true}]}").unwrap();
+    /// let expected = Value::Bool(true);
+    /// assert_eq!(v.pointer("/a~1b/1/c"), Some(&expected));
+    /// assert!(v.pointer("/a~1b/5").is_none());
+    /// assert!(v.pointer("").is_some());
+    /// ```
+    pub fn pointer(&self, ptr: &str) -> Option<&Value> {
+        if ptr.is_empty() {
+            return Some(self);
+        }
+        if !ptr.starts_with('/') {
+            return None;
+        }
+        let mut cur = self;
+        for part in ptr[1..].split('/') {
+            let key = part.replace("~1", "/").replace("~0", "~");
+            cur = match cur {
+                Value::Object(o) => o.get(&key)?,
+                Value::Array(a) => {
+                    let i = parse_array_index(key.as_str())?;
+                    if i >= a.len() {
+                        return None;
+                    }
+                    &a[i]
+                }
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    /// Returns `true` if the value is a boolean.
+    pub fn is_boolean(&self) -> bool {
+        match self {
+            Value::Bool(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the value is a number.
+    pub fn is_number(&self) -> bool {
+        match self {
+            Value::Number(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the value is a string.
+    pub fn is_string(&self) -> bool {
+        match self {
+            Value::String(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the value is an array.
+    pub fn is_array(&self) -> bool {
+        match self {
+            Value::Array(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the value is an object.
+    pub fn is_object(&self) -> bool {
+        match self {
+            Value::Object(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The value, leaving `null` in its place.
+    pub fn take(&mut self) -> Value {
+        std::mem::replace(self, Value::Null)
+    }
+
+    // What the value is, for an error.
+    fn unexpected(&self) -> Unexpected<'_> {
+        match self {
+            Value::Null => Unexpected::Unit,
+            Value::Bool(b) => Unexpected::Bool(*b),
+            Value::Number(Number::PosInt(n)) => Unexpected::Unsigned(*n),
+            Value::Number(Number::NegInt(n)) => Unexpected::Signed(*n),
+            Value::Number(Number::Float(x)) => Unexpected::Float(*x),
+            Value::String(s) => Unexpected::Str(s.as_str()),
+            Value::Array(_) => Unexpected::Seq,
+            Value::Object(_) => Unexpected::Map,
+        }
+    }
+
+    // What the value is, for a panic's message.
+    fn kind(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+}
+
+impl Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match to_string(self) {
+            Ok(s) => f.write_str(s.as_str()),
+            Err(_) => Err(fmt::Error),
+        }
+    }
+}
+
+impl Serialize for Number {
+    fn serialize<S: ser::Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
+        match self {
+            Number::PosInt(n) => s.serialize_u64(*n),
+            Number::NegInt(n) => s.serialize_i64(*n),
+            Number::Float(x) => s.serialize_f64(*x),
+        }
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: ser::Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
+        match self {
+            Value::Null => s.serialize_unit(),
+            Value::Bool(b) => s.serialize_bool(*b),
+            Value::Number(n) => n.serialize(s),
+            Value::String(x) => s.serialize_str(x.as_str()),
+            Value::Array(a) => a.serialize(s),
+            Value::Object(o) => o.serialize(s),
+        }
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> StdResult<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> StdResult<Value, E> {
+        Ok(Value::Number(if v < 0 {
+            Number::NegInt(v)
+        } else {
+            Number::PosInt(v as u64)
+        }))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> StdResult<Value, E> {
+        Ok(Value::Number(Number::PosInt(v)))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> StdResult<Value, E> {
+        Ok(Value::Number(Number::Float(v)))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> StdResult<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> StdResult<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E: de::Error>(self) -> StdResult<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> StdResult<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(self, d: D) -> StdResult<Value, D::Error> {
+        Value::deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> StdResult<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(x) = seq.next_element::<Value>()? {
+            out.push(x);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> StdResult<Value, A::Error> {
+        let mut out = BTreeMap::new();
+        while let Some((k, v)) = map.next_entry::<String, Value>()? {
+            out.insert(k, v);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> StdResult<Value, D::Error> {
+        d.deserialize_any(ValueVisitor)
+    }
+}
+
+/// A JSON object's members, stored in a `BTreeMap` so keys are kept in
+/// order.
+pub type Map<K, V> = BTreeMap<K, V>;
+
+/// Converts a value into a [`Value`].
+///
+/// The value is as [`from_str`](crate::from_str) would read from the JSON
+/// text [`to_string`](crate::to_string) writes, without the text: map keys
+/// become strings, struct fields an object's members, an enum variant with
+/// fields `{"Variant": payload}`.
+///
+/// # Errors
+///
+/// Fails if `x`'s `Serialize` implementation fails, or if `x` contains a map
+/// whose keys are not strings, chars, bools or integers, or an integer out
+/// of the range of `i64` and `u64`.
+///
+/// # Examples
+///
+/// ```
+/// use json::{self, Value};
+/// use serde::Serialize;
+///
+/// #[derive(Serialize)]
+/// struct User {
+///     name: String,
+///     tags: Vec<String>,
+/// }
+///
+/// let v = json::to_value(&User {
+///     name: "Ann".to_string(),
+///     tags: vec!["x".to_string()],
+/// })
+/// .unwrap();
+/// assert_eq!(&v["name"], &Value::from("Ann"));
+/// assert_eq!(v["tags"][0].as_str(), Some("x"));
+///
+/// let v = json::to_value(&(1, "a")).unwrap();
+/// assert_eq!(v[0].as_i64(), Some(1));
+/// assert_eq!(&v[1], &Value::from("a"));
+/// ```
+pub fn to_value<T: Serialize + ?Sized>(x: &T) -> Result<Value> {
+    x.serialize(ValueSerializer)
+}
+
+/// Reads a `T` from a [`Value`]: the value acts as the
+/// `serde::Deserializer`.
+///
+/// # Errors
+///
+/// As [`from_str`](crate::from_str) for a value that does not fit `T` (the
+/// error has no position).
+///
+/// # Examples
+///
+/// ```
+/// use json::{self, Value};
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize, Debug, PartialEq)]
+/// enum Shape {
+///     Circle(f64),
+///     Rect { w: u32, h: u32 },
+/// }
+///
+/// let v: Value = json::from_str("[1, 2, 3]").unwrap();
+/// let xs: Vec<i32> = json::from_value(v).unwrap();
+/// assert_eq!(xs, [1, 2, 3]);
+///
+/// let v: Value = json::from_str("{\"Rect\": {\"w\": 2, \"h\": 3}}").unwrap();
+/// assert_eq!(json::from_value::<Shape>(v).unwrap(), Shape::Rect { w: 2, h: 3 });
+/// assert!(json::from_value::<u8>(Value::from(300)).is_err());
+/// ```
+pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T> {
+    T::deserialize(value)
+}
+
+// The error for a value of the wrong type (what: what was expected).
+fn wrong_type(v: &Value, what: &str) -> Error {
+    invalid_type(v.unexpected(), what)
+}
+
+fn invalid_type(u: Unexpected<'_>, what: &str) -> Error {
+    <Error as de::Error>::invalid_type(u, &what)
+}
+
+fn invalid_value(u: Unexpected<'_>, what: &str) -> Error {
+    <Error as de::Error>::invalid_value(u, &what)
+}
+
+fn invalid_length(len: usize, what: &str) -> Error {
+    <Error as de::Error>::invalid_length(len, &what)
+}
+
+// --- Value as a Deserializer -------------------------------------------------
+
+/// A `Value` is a `serde::Deserializer`: [`from_value`]
+/// reads any `T: DeserializeOwned` from one, taking its strings without
+/// copying them. `&'de Value` is one too, leaving the value as it is and
+/// borrowing its strings for `'de`.
+impl<'de> de::Deserializer<'de> for Value {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self {
+            Value::Null => v.visit_unit(),
+            Value::Bool(b) => v.visit_bool(b),
+            Value::Number(n) => n.visit(v),
+            Value::String(s) => v.visit_string(s),
+            Value::Array(a) => visit_array(a, v),
+            Value::Object(o) => v.visit_map(Entries {
+                it: o.into_iter(),
+                value: None,
+            }),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self {
+            Value::Null => v.visit_none(),
+            x => v.visit_some(x),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &str, v: V) -> Result<V::Value> {
+        v.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _variants: &[&str],
+        v: V,
+    ) -> Result<V::Value> {
+        match self {
+            Value::String(s) => v.visit_enum(ValueEnum {
+                variant: s,
+                value: None,
+            }),
+            Value::Object(o) => {
+                if o.len() != 1 {
+                    return Err(invalid_value(Unexpected::Map, "a map with a single key"));
+                }
+                let (k, x) = o.into_iter().next().unwrap();
+                v.visit_enum(ValueEnum {
+                    variant: k,
+                    value: Some(x),
+                })
+            }
+            x => Err(wrong_type(&x, "a string or a map")),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        v.visit_unit()
+    }
+}
+
+// An array's elements to the visitor, which must take all of them.
+fn visit_array<'de, V: Visitor<'de>>(a: Vec<Value>, v: V) -> Result<V::Value> {
+    let len = a.len();
+    let mut taken = 0;
+    let out = v.visit_seq(Elements {
+        items: a,
+        at: &mut taken,
+    })?;
+    if taken < len {
+        return Err(invalid_length(len, "fewer elements in array"));
+    }
+    Ok(out)
+}
+
+struct Elements<'a> {
+    items: Vec<Value>,
+    at: &'a mut usize,
+}
+
+impl<'de, 'a> SeqAccess<'de> for Elements<'a> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        let i = *self.at;
+        if i >= self.items.len() {
+            return Ok(None);
+        }
+        *self.at = i + 1;
+        Ok(Some(seed.deserialize(self.items[i].take())?))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.items.len() - *self.at)
+    }
+}
+
+struct Entries {
+    it: std::collections::btree_map::IntoIter<String, Value>,
+    value: Option<Value>,
+}
+
+impl<'de> MapAccess<'de> for Entries {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        match self.it.next() {
+            Some((k, x)) => {
+                self.value = Some(x);
+                Ok(Some(seed.deserialize(MapKey {
+                    s: Reference::Copied(k.as_str()),
+                    at: usize::MAX,
+                })?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        match self.value.take() {
+            Some(x) => seed.deserialize(x),
+            None => Err(<Error as de::Error>::custom("value is missing")),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.it.len())
+    }
+}
+
+// An enum: "Variant" (value None) or {"Variant": value}.
+struct ValueEnum {
+    variant: String,
+    value: Option<Value>,
+}
+
+impl<'de> EnumAccess<'de> for ValueEnum {
+    type Error = Error;
+    type Variant = ValueVariant;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, ValueVariant)> {
+        let v = seed.deserialize(Name { s: self.variant })?;
+        Ok((v, ValueVariant { value: self.value }))
+    }
+}
+
+struct ValueVariant {
+    value: Option<Value>,
+}
+
+impl<'de> VariantAccess<'de> for ValueVariant {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        match self.value {
+            None | Some(Value::Null) => Ok(()),
+            Some(x) => Err(wrong_type(&x, "unit variant")),
+        }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        match self.value {
+            Some(x) => seed.deserialize(x),
+            None => Err(invalid_type(Unexpected::UnitVariant, "newtype variant")),
+        }
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value> {
+        match self.value {
+            Some(Value::Array(a)) => visit_array(a, v),
+            Some(x) => Err(wrong_type(&x, "tuple variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "tuple variant")),
+        }
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], v: V) -> Result<V::Value> {
+        match self.value {
+            Some(Value::Object(o)) => v.visit_map(Entries {
+                it: o.into_iter(),
+                value: None,
+            }),
+            Some(Value::Array(a)) => visit_array(a, v),
+            Some(x) => Err(wrong_type(&x, "struct variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "struct variant")),
+        }
+    }
+}
+
+impl<'de> de::Deserializer<'de> for &'de Value {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self {
+            Value::Null => v.visit_unit(),
+            Value::Bool(b) => v.visit_bool(*b),
+            Value::Number(n) => n.visit(v),
+            Value::String(s) => v.visit_borrowed_str(s.as_str()),
+            Value::Array(a) => visit_array_ref(a.as_slice(), v),
+            Value::Object(o) => v.visit_map(EntriesRef {
+                it: o.iter(),
+                value: None,
+            }),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self {
+            Value::Null => v.visit_none(),
+            _ => v.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &str, v: V) -> Result<V::Value> {
+        v.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _variants: &[&str],
+        v: V,
+    ) -> Result<V::Value> {
+        match self {
+            Value::String(s) => v.visit_enum(ValueEnumRef {
+                variant: s.as_str(),
+                value: None,
+            }),
+            Value::Object(o) => {
+                if o.len() != 1 {
+                    return Err(invalid_value(Unexpected::Map, "a map with a single key"));
+                }
+                let (k, x) = o.iter().next().unwrap();
+                v.visit_enum(ValueEnumRef {
+                    variant: k.as_str(),
+                    value: Some(x),
+                })
+            }
+            _ => Err(wrong_type(self, "a string or a map")),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        v.visit_unit()
+    }
+}
+
+fn visit_array_ref<'de, V: Visitor<'de>>(a: &'de [Value], v: V) -> Result<V::Value> {
+    let mut taken = 0;
+    let out = v.visit_seq(ElementsRef {
+        items: a,
+        at: &mut taken,
+    })?;
+    if taken < a.len() {
+        return Err(invalid_length(a.len(), "fewer elements in array"));
+    }
+    Ok(out)
+}
+
+struct ElementsRef<'de, 'a> {
+    items: &'de [Value],
+    at: &'a mut usize,
+}
+
+impl<'de, 'a> SeqAccess<'de> for ElementsRef<'de, 'a> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        let i = *self.at;
+        if i >= self.items.len() {
+            return Ok(None);
+        }
+        *self.at = i + 1;
+        Ok(Some(seed.deserialize(&self.items[i])?))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.items.len() - *self.at)
+    }
+}
+
+struct EntriesRef<'de> {
+    it: std::collections::btree_map::Iter<'de, String, Value>,
+    value: Option<&'de Value>,
+}
+
+impl<'de> MapAccess<'de> for EntriesRef<'de> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        match self.it.next() {
+            Some((k, x)) => {
+                self.value = Some(x);
+                Ok(Some(seed.deserialize(MapKey {
+                    s: Reference::Borrowed(k.as_str()),
+                    at: usize::MAX,
+                })?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        match self.value.take() {
+            Some(x) => seed.deserialize(x),
+            None => Err(<Error as de::Error>::custom("value is missing")),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.it.len())
+    }
+}
+
+struct ValueEnumRef<'de> {
+    variant: &'de str,
+    value: Option<&'de Value>,
+}
+
+impl<'de> EnumAccess<'de> for ValueEnumRef<'de> {
+    type Error = Error;
+    type Variant = ValueVariantRef<'de>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, ValueVariantRef<'de>)> {
+        let v = seed.deserialize(MapKey {
+            s: Reference::Borrowed(self.variant),
+            at: usize::MAX,
+        })?;
+        Ok((v, ValueVariantRef { value: self.value }))
+    }
+}
+
+struct ValueVariantRef<'de> {
+    value: Option<&'de Value>,
+}
+
+impl<'de> VariantAccess<'de> for ValueVariantRef<'de> {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        match self.value {
+            None | Some(Value::Null) => Ok(()),
+            Some(x) => Err(wrong_type(x, "unit variant")),
+        }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        match self.value {
+            Some(x) => seed.deserialize(x),
+            None => Err(invalid_type(Unexpected::UnitVariant, "newtype variant")),
+        }
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value> {
+        match self.value {
+            Some(Value::Array(a)) => visit_array_ref(a.as_slice(), v),
+            Some(x) => Err(wrong_type(x, "tuple variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "tuple variant")),
+        }
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], v: V) -> Result<V::Value> {
+        match self.value {
+            Some(Value::Object(o)) => v.visit_map(EntriesRef {
+                it: o.iter(),
+                value: None,
+            }),
+            Some(Value::Array(a)) => visit_array_ref(a.as_slice(), v),
+            Some(x) => Err(wrong_type(x, "struct variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "struct variant")),
+        }
+    }
+}
+
+// --- Value from Serialize ----------------------------------------------------
+
+// The serde::Serializer whose output is a Value, used by to_value.
+struct ValueSerializer;
+
+// An array or object being built by a ValueSerializer (for an enum
+// variant's content, inside `{"Variant": ...}`).
+struct ValueCompound {
+    items: Vec<Value>,
+    map: BTreeMap<String, Value>,
+    // A map's key, until its value comes.
+    key: Option<String>,
+    variant: Option<String>,
+    array: bool,
+}
+
+fn value_compound(array: bool, len: usize, variant: Option<String>) -> ValueCompound {
+    ValueCompound {
+        items: if array {
+            Vec::with_capacity(len)
+        } else {
+            Vec::new()
+        },
+        map: BTreeMap::new(),
+        key: None,
+        variant,
+        array,
+    }
+}
+
+// {"name": v}
+fn variant_value(name: &str, v: Value) -> Value {
+    let mut m = BTreeMap::new();
+    m.insert(name.to_string(), v);
+    Value::Object(m)
+}
+
+impl ValueCompound {
+    fn element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.map
+            .insert(key.to_string(), value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        let v = if self.array {
+            Value::Array(self.items)
+        } else {
+            Value::Object(self.map)
+        };
+        Ok(match self.variant {
+            Some(name) => variant_value(name.as_str(), v),
+            None => v,
+        })
+    }
+}
+
+// A map key's text, as JSON writes it: a string, or an integer's or a
+// bool's text.
+fn key_string(v: Value) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s),
+        Value::Number(Number::PosInt(n)) => Ok(n.to_string()),
+        Value::Number(Number::NegInt(n)) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(if b { "true" } else { "false" }.to_string()),
+        _ => Err(key_error()),
+    }
+}
+
+fn out_of_range() -> Error {
+    <Error as ser::Error>::custom("number out of range")
+}
+
+impl ser::Serializer for ValueSerializer {
+    type Ok = Value;
+    type Error = Error;
+    type SerializeSeq = ValueCompound;
+    type SerializeTuple = ValueCompound;
+    type SerializeTupleStruct = ValueCompound;
+    type SerializeTupleVariant = ValueCompound;
+    type SerializeMap = ValueCompound;
+    type SerializeStruct = ValueCompound;
+    type SerializeStructVariant = ValueCompound;
+
+    fn serialize_bool(self, v: bool) -> Result<Value> {
+        Ok(Value::Bool(v))
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Value> {
+        Ok(Value::from(v))
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Value> {
+        Ok(Value::Number(Number::PosInt(v)))
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<Value> {
+        if v >= 0 && v <= u64::MAX as i128 {
+            return Ok(Value::Number(Number::PosInt(v as u64)));
+        }
+        if v < 0 && v >= i64::MIN as i128 {
+            return Ok(Value::Number(Number::NegInt(v as i64)));
+        }
+        Err(out_of_range())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<Value> {
+        if v <= u64::MAX as u128 {
+            return Ok(Value::Number(Number::PosInt(v as u64)));
+        }
+        Err(out_of_range())
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Value> {
+        Ok(Value::from(v))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Value> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value> {
+        let mut a: Vec<Value> = Vec::with_capacity(v.len());
+        for b in v.iter() {
+            a.push(Value::Number(Number::PosInt(*b as u64)));
+        }
+        Ok(Value::Array(a))
+    }
+
+    fn serialize_none(self) -> Result<Value> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<Value> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<Value> {
+        Ok(Value::Null)
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+    ) -> Result<Value> {
+        Ok(Value::String(variant.to_string()))
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> Result<Value> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        value: &T,
+    ) -> Result<Value> {
+        Ok(variant_value(variant, value.serialize(ValueSerializer)?))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<ValueCompound> {
+        Ok(value_compound(true, len.unwrap_or(0), None))
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<ValueCompound> {
+        Ok(value_compound(true, len, None))
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, len: usize) -> Result<ValueCompound> {
+        Ok(value_compound(true, len, None))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        len: usize,
+    ) -> Result<ValueCompound> {
+        Ok(value_compound(true, len, Some(variant.to_string())))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<ValueCompound> {
+        Ok(value_compound(false, 0, None))
+    }
+
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<ValueCompound> {
+        Ok(value_compound(false, 0, None))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<ValueCompound> {
+        Ok(value_compound(false, 0, Some(variant.to_string())))
+    }
+}
+
+impl SerializeSeq for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl SerializeTuple for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl SerializeTupleStruct for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl SerializeTupleVariant for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl SerializeMap for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
+        self.key = Some(key_string(key.serialize(ValueSerializer)?)?);
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        let Some(k) = self.key.take() else {
+            return Err(<Error as ser::Error>::custom(
+                "serialize_value before serialize_key",
+            ));
+        };
+        self.map.insert(k, value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl SerializeStruct for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.field(key, value)
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl SerializeStructVariant for ValueCompound {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.field(key, value)
+    }
+
+    fn end(self) -> Result<Value> {
+        self.finish()
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Value {
+        Value::Bool(b)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(n: i64) -> Value {
+        Value::Number(if n < 0 {
+            Number::NegInt(n)
+        } else {
+            Number::PosInt(n as u64)
+        })
+    }
+}
+
+impl From<u64> for Value {
+    fn from(n: u64) -> Value {
+        Value::Number(Number::PosInt(n))
+    }
+}
+
+macro_rules! impl_from_signed_for_value {
+    ($t:ty) => {
+        impl From<$t> for Value {
+            fn from(n: $t) -> Value {
+                Value::from(n as i64)
+            }
+        }
+    };
+}
+
+macro_rules! impl_from_unsigned_for_value {
+    ($t:ty) => {
+        impl From<$t> for Value {
+            fn from(n: $t) -> Value {
+                Value::Number(Number::PosInt(n as u64))
+            }
+        }
+    };
+}
+
+impl_from_signed_for_value!(i8);
+impl_from_signed_for_value!(i16);
+impl_from_signed_for_value!(i32);
+impl_from_signed_for_value!(isize);
+impl_from_unsigned_for_value!(u8);
+impl_from_unsigned_for_value!(u16);
+impl_from_unsigned_for_value!(u32);
+impl_from_unsigned_for_value!(usize);
+
+impl From<f64> for Value {
+    /// A number (NaN and the infinities, which JSON cannot write, become
+    /// `null`).
+    fn from(x: f64) -> Value {
+        if x.is_finite() {
+            Value::Number(Number::Float(x))
+        } else {
+            Value::Null
+        }
+    }
+}
+
+impl<'a> From<&'a str> for Value {
+    fn from(s: &'a str) -> Value {
+        Value::String(s.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Value {
+        Value::String(s)
+    }
+}
+
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    /// An array of the elements.
+    fn from(a: Vec<T>) -> Value {
+        let mut out: Vec<Value> = Vec::with_capacity(a.len());
+        for x in a {
+            out.push(x.into());
+        }
+        Value::Array(out)
+    }
+}
+
+impl<'a, T: Clone + Into<Value>> From<&'a [T]> for Value {
+    /// An array of the elements (copied).
+    fn from(a: &'a [T]) -> Value {
+        let mut out: Vec<Value> = Vec::with_capacity(a.len());
+        for x in a.iter() {
+            out.push(x.clone().into());
+        }
+        Value::Array(out)
+    }
+}
+
+impl From<f32> for Value {
+    /// A number (NaN and the infinities are `null`).
+    fn from(x: f32) -> Value {
+        Value::from(x as f64)
+    }
+}
+
+impl From<Number> for Value {
+    fn from(n: Number) -> Value {
+        Value::Number(n)
+    }
+}
+
+impl From<()> for Value {
+    /// `null`.
+    fn from(_u: ()) -> Value {
+        Value::Null
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Value {
+    fn from(o: BTreeMap<String, Value>) -> Value {
+        Value::Object(o)
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    /// The value, or `null` for `None`.
+    fn from(o: Option<T>) -> Value {
+        o.map_or(Value::Null, |x| x.into())
+    }
+}
+
+static NULL: Value = Value::Null;
+
+impl<'a> std::ops::Index<&'a str> for Value {
+    type Output = Value;
+
+    /// The member named key of an object; `null` if there is none or this
+    /// is not an object.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{self, Value};
+    ///
+    /// let v: Value = json::from_str("{\"a\": {\"b\": [10, 20]}}").unwrap();
+    /// assert_eq!(v["a"]["b"][1].as_i64(), Some(20));
+    /// assert!(v["missing"]["x"].is_null());
+    /// ```
+    fn index(&self, key: &'a str) -> &Value {
+        self.get(key).unwrap_or(&NULL)
+    }
+}
+
+impl std::ops::Index<usize> for Value {
+    type Output = Value;
+
+    /// The element at i of an array; `null` if there is none or this is
+    /// not an array.
+    fn index(&self, i: usize) -> &Value {
+        match self {
+            Value::Array(a) => {
+                if i < a.len() {
+                    &a[i]
+                } else {
+                    &NULL
+                }
+            }
+            _ => &NULL,
+        }
+    }
+}
+
+impl<'a> std::ops::IndexMut<&'a str> for Value {
+    /// The member named key of an object, added as `null` if there is none;
+    /// a `null` value first becomes an empty object.
+    ///
+    /// # Panics
+    ///
+    /// If the value is neither an object nor `null`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::Value;
+    ///
+    /// let mut v = Value::Null;
+    /// v["a"]["b"] = Value::from(1);
+    /// v["c"] = Value::from(true);
+    /// assert_eq!(v.to_string(), "{\"a\":{\"b\":1},\"c\":true}");
+    /// ```
+    fn index_mut(&mut self, key: &'a str) -> &mut Value {
+        if self.is_null() {
+            *self = Value::Object(BTreeMap::new());
+        }
+        match self {
+            Value::Object(o) => {
+                if !o.contains_key(key) {
+                    o.insert(key.to_string(), Value::Null);
+                }
+                o.get_mut(key).unwrap()
+            }
+            _ => {
+                let kind = self.kind();
+                panic!("cannot access key {:?} in JSON {}", key, kind)
+            }
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Value {
+    /// The element at i of an array.
+    ///
+    /// # Panics
+    ///
+    /// If the value is not an array or i is out of its bounds.
+    fn index_mut(&mut self, i: usize) -> &mut Value {
+        let kind = self.kind();
+        match self {
+            Value::Array(a) => {
+                let n = a.len();
+                if i >= n {
+                    panic!("cannot access index {} of JSON array of length {}", i, n);
+                }
+                &mut a[i]
+            }
+            _ => panic!("cannot access index {} of JSON {}", i, kind),
+        }
+    }
+}
+
+/// What [`Value::get`] and [`Value::get_mut`] take: a key (`&str`,
+/// `String`, `&String`) for an object's member, or a `usize` for an
+/// array's element.
+pub trait Index {
+    /// The member or element of `v` it leads to, if any.
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value>;
+
+    /// The member or element of `v` it leads to, if any, to change.
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value>;
+}
+
+impl Index for usize {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        match v {
+            Value::Array(a) => a.get(*self),
+            _ => None,
+        }
+    }
+
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
+        match v {
+            Value::Array(a) => a.get_mut(*self),
+            _ => None,
+        }
+    }
+}
+
+impl Index for str {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        match v {
+            Value::Object(o) => o.get(self),
+            _ => None,
+        }
+    }
+
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
+        match v {
+            Value::Object(o) => o.get_mut(self),
+            _ => None,
+        }
+    }
+}
+
+impl Index for String {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        self.as_str().index_into(v)
+    }
+
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
+        self.as_str().index_into_mut(v)
+    }
+}
+
+impl<'a, T: ?Sized + Index> Index for &'a T {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        (**self).index_into(v)
+    }
+
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
+        (**self).index_into_mut(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::*;
+
+    #[derive(Serialize)]
+    enum Shape {
+        Line(i32, i32),
+    }
+
+    #[test]
+    fn value_serializer_direct() {
+        let v = Some(vec![1, 2]).serialize(ValueSerializer).unwrap();
+        assert_eq!(v, Value::from(vec![1, 2]));
+        assert_eq!(
+            Shape::Line(1, 2)
+                .serialize(ValueSerializer)
+                .unwrap()
+                .to_string(),
+            "{\"Line\":[1,2]}"
+        );
+    }
+
+    #[test]
+    fn pointer_rfc6901_array_indices() {
+        let v: Value = crate::from_str("{\"arr\": [10, 20, 30]}").unwrap();
+        assert_eq!(v.pointer("/arr/0"), Some(&Value::from(10)));
+        assert_eq!(v.pointer("/arr/2"), Some(&Value::from(30)));
+        // RFC 6901 forbids leading zeros, leading signs, and '-' for array indexing.
+        assert_eq!(v.pointer("/arr/00"), None);
+        assert_eq!(v.pointer("/arr/01"), None);
+        assert_eq!(v.pointer("/arr/+0"), None);
+        assert_eq!(v.pointer("/arr/+1"), None);
+        assert_eq!(v.pointer("/arr/-"), None);
+        assert_eq!(v.pointer("/arr/-1"), None);
+    }
+
+    #[test]
+    fn float_map_key_error_message() {
+        struct FloatKeyMap;
+        impl Serialize for FloatKeyMap {
+            fn serialize<S: ser::Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry(&1.5f64, &true)?;
+                m.end()
+            }
+        }
+
+        let err1 = crate::to_string(&FloatKeyMap).unwrap_err();
+        assert_eq!(
+            err1.to_string(),
+            "json: a map key must be a string, an integer, a bool or a char"
+        );
+        let err2 = to_value(&FloatKeyMap).unwrap_err();
+        assert_eq!(
+            err2.to_string(),
+            "json: a map key must be a string, an integer, a bool or a char"
+        );
+    }
+}

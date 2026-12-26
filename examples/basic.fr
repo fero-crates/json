@@ -1,0 +1,78 @@
+use std::borrow::Cow;
+
+use json::{Deserializer, PrettyFormatter, Serializer, Value, json};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    project_name: String,
+    version: String,
+    active: bool,
+    contributors: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct BorrowedHeader<'a> {
+    host: &'a str,
+    #[serde(borrow)]
+    agent: Cow<'a, str>,
+}
+
+fn main() {
+    // 1. Typed serde round-trip
+    let proj = Project {
+        project_name: "fero-json".to_string(),
+        version: "0.1.7".to_string(),
+        active: true,
+        contributors: vec!["Ada".to_string(), "Grace".to_string()],
+    };
+    let compact = json::to_string(&proj).unwrap();
+    println!("compact: {}", compact);
+    let decoded: Project = json::from_str(compact.as_str()).unwrap();
+    assert_eq!(decoded, proj);
+
+    // 2. Pretty printing with custom indentation
+    let mut ser =
+        Serializer::with_formatter(Vec::<u8>::new(), PrettyFormatter::with_indent(b"    "));
+    proj.serialize(&mut ser).unwrap();
+    let pretty = String::from_utf8(ser.into_inner()).unwrap();
+    println!("pretty:\n{}", pretty);
+
+    // 3. Constructing dynamic Values with json! and querying via Value::pointer
+    let env_key = "region";
+    let doc = json!({
+        "service/api": {
+            "endpoints": ["/health", "/v1/items"],
+            (env_key): "us-west",
+        },
+        "retries": 3,
+    });
+    assert_eq!(
+        doc.pointer("/service~1api/endpoints/1").and_then(|v| v.as_str()),
+        Some("/v1/items")
+    );
+    assert_eq!(
+        doc.pointer("/service~1api/region").and_then(|v| v.as_str()),
+        Some("us-west")
+    );
+    println!("pointer: {}", doc.pointer("/service~1api/endpoints/1").unwrap());
+
+    // 4. Streaming multiple JSON values with StreamDeserializer
+    let ndjson = "{\"id\":1} {\"id\":2} {\"id\":3}";
+    let stream = Deserializer::from_str(ndjson).into_iter::<Value>();
+    let mut ids: Vec<i64> = Vec::new();
+    for item in stream {
+        let v = item.unwrap();
+        ids.push(v["id"].as_i64().unwrap());
+    }
+    assert_eq!(ids, vec![1, 2, 3]);
+    println!("streamed ids: {:?}", ids);
+
+    // 5. Zero-copy borrowing from input string
+    let raw = r#"{"host":"example.org","agent":"fero-client"}"#;
+    let hdr: BorrowedHeader = json::from_str(raw).unwrap();
+    assert_eq!(hdr.host, "example.org");
+    assert_eq!(hdr.agent, Cow::Borrowed("fero-client"));
+    println!("borrowed: {:?}", hdr);
+}

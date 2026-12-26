@@ -223,5 +223,5 @@ fn errors() {
     m.insert(vec![1], 1);
     let e = json::to_writer(Vec::<u8>::new(), &m).unwrap_err();
     assert!(e.is_data());
-    assert_eq!(e.to_string(), "json: a map key must be a string, a number, a bool or a char");
+    assert_eq!(e.to_string(), "json: a map key must be a string, an integer, a bool or a char");
 }

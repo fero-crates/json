@@ -1,0 +1,1001 @@
+//! JSON serialization: [`Serializer`], [`Formatter`], [`CompactFormatter`],
+//! [`PrettyFormatter`], [`Compound`], and the `to_*` convenience functions.
+
+use std::{
+    clone::Clone,
+    default::Default,
+    io,
+    marker::Sized,
+    option::Option,
+    result::Result::{Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use serde::ser::{
+    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+    SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer as _,
+};
+
+use crate::error::{Category, Error, Result, error};
+
+/// Serializes a value as a compact JSON string.
+///
+/// Struct fields are written in declaration order, with no whitespace
+/// between tokens; see [`to_string_pretty`] for indented output.
+///
+/// # Errors
+///
+/// Fails if `x`'s `Serialize` implementation fails, or if `x` contains a map
+/// whose keys are not strings, chars or integers.
+///
+/// # Examples
+///
+/// ```
+/// use json;
+/// use serde::Serialize;
+///
+/// #[derive(Serialize)]
+/// struct User {
+///     name: String,
+///     age: u32,
+///     tags: Vec<String>,
+/// }
+///
+/// let u = User {
+///     name: "Ann".to_string(),
+///     age: 30,
+///     tags: vec!["admin".to_string()],
+/// };
+/// assert_eq!(json::to_string(&u).unwrap(), "{\"name\":\"Ann\",\"age\":30,\"tags\":[\"admin\"]}");
+///
+/// assert_eq!(json::to_string(&Some(1.5)).unwrap(), "1.5");
+/// assert_eq!(json::to_string(&(1, "a", true)).unwrap(), "[1,\"a\",true]");
+/// ```
+pub fn to_string<T: Serialize + ?Sized>(x: &T) -> Result<String> {
+    let v = to_buf(x, CompactFormatter)?;
+    Ok(unsafe { String::from_utf8_unchecked(v) })
+}
+
+// x's text in a buffer (to_vec's and to_string's: no writer).
+fn to_buf<T: Serialize + ?Sized, F: Formatter>(x: &T, formatter: F) -> Result<Vec<u8>> {
+    let mut ser = Serializer {
+        writer: io::sink(),
+        formatter,
+        out: Vec::with_capacity(128),
+        depth: 0,
+        keep: true,
+    };
+    x.serialize(&mut ser)?;
+    Ok(ser.out)
+}
+
+/// Serializes a value as a pretty-printed JSON string.
+///
+/// Each array element and object member is on a line of its own, indented
+/// by two spaces per level, and object keys are followed by `": "`. Empty
+/// arrays and objects are written as `[]` and `{}`.
+///
+/// # Errors
+///
+/// Fails in the same cases as [`to_string`].
+///
+/// # Examples
+///
+/// ```
+/// use json;
+/// use serde::Serialize;
+///
+/// #[derive(Serialize)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+/// }
+///
+/// let s = json::to_string_pretty(&Point { x: 1, y: 2 }).unwrap();
+/// assert_eq!(s, "{\n  \"x\": 1,\n  \"y\": 2\n}");
+/// ```
+pub fn to_string_pretty<T: Serialize + ?Sized>(x: &T) -> Result<String> {
+    let v = to_buf(x, PrettyFormatter::new())?;
+    Ok(unsafe { String::from_utf8_unchecked(v) })
+}
+
+/// Serializes a value as a compact JSON byte vector (as [`to_string`]).
+///
+/// # Examples
+///
+/// ```
+/// use json;
+///
+/// assert_eq!(json::to_vec(&[1, 2]).unwrap(), b"[1,2]".to_vec());
+/// ```
+pub fn to_vec<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
+    to_buf(x, CompactFormatter)
+}
+
+/// Serializes a value as a pretty-printed JSON byte vector (as
+/// [`to_string_pretty`]).
+pub fn to_vec_pretty<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
+    to_buf(x, PrettyFormatter::new())
+}
+
+/// Serializes a value as compact JSON into a writer (as [`to_string`]),
+/// with a [`Serializer`].
+///
+/// The text goes to the writer as it is made, in pieces of about 32 KB (it
+/// is not made whole first), so a writer that is slow to write to needs no
+/// `std::io::BufWriter` around it.
+///
+/// # Errors
+///
+/// As [`to_string`], and an error of the writer's (`is_io()`). After an
+/// error, part of the text may have been written.
+///
+/// # Examples
+///
+/// ```
+/// use json;
+///
+/// let mut out: Vec<u8> = Vec::new();
+/// json::to_writer(&mut out, &(1, "a")).unwrap();
+/// assert_eq!(out, b"[1,\"a\"]".to_vec());
+/// ```
+pub fn to_writer<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -> Result<()> {
+    let mut ser = Serializer::new(writer);
+    x.serialize(&mut ser)
+}
+
+/// Serializes a value as pretty-printed JSON into a writer (as
+/// [`to_string_pretty`] and [`to_writer`]).
+pub fn to_writer_pretty<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -> Result<()> {
+    let mut ser = Serializer::pretty(writer);
+    x.serialize(&mut ser)
+}
+
+// --- Writing -----------------------------------------------------------------
+
+/// Writes values as JSON text into a writer.
+///
+/// `&mut Serializer<W, F>` implements
+/// `serde::Serializer`: `x.serialize(&mut ser)` writes
+/// `x`, and several values can be written one after another. The text is
+/// gathered in a buffer of its own and handed to the writer whenever about
+/// 32 KB have gathered and when a value is complete, so a writer that is
+/// slow to write to (a file, a socket) needs no
+/// `std::io::BufWriter` around it. The formatter `F` places the
+/// whitespace: [`CompactFormatter`] (none, the default) or
+/// [`PrettyFormatter`].
+///
+/// [`to_writer`] and [`to_writer_pretty`] write one value with it.
+///
+/// # Examples
+///
+/// ```
+/// use json::{self, Serializer};
+/// use serde::Serialize;
+///
+/// let mut ser = Serializer::new(Vec::<u8>::new());
+/// (1, "a").serialize(&mut ser).unwrap();
+/// true.serialize(&mut ser).unwrap();
+/// assert_eq!(ser.into_inner(), b"[1,\"a\"]true".to_vec());
+///
+/// let mut ser = Serializer::pretty(Vec::<u8>::new());
+/// (1, 2).serialize(&mut ser).unwrap();
+/// assert_eq!(ser.into_inner(), b"[\n  1,\n  2\n]".to_vec());
+/// ```
+pub struct Serializer<W, F = CompactFormatter> {
+    writer: W,
+    formatter: F,
+    // The text not yet handed to the writer.
+    out: Vec<u8>,
+    // Arrays and objects open (0: the value written is complete).
+    depth: usize,
+    // to_vec's and to_string's: the text stays in out.
+    keep: bool,
+}
+
+impl<W: io::Write> Serializer<W> {
+    /// A serializer writing compact JSON (no whitespace) into `writer`.
+    pub fn new(writer: W) -> Serializer<W> {
+        Serializer::with_formatter(writer, CompactFormatter)
+    }
+}
+
+impl<W: io::Write> Serializer<W, PrettyFormatter<'static>> {
+    /// A serializer writing pretty-printed JSON into `writer`: each array
+    /// element and object member on a line of its own, indented by two
+    /// spaces per level (as [`to_string_pretty`]).
+    pub fn pretty(writer: W) -> Serializer<W, PrettyFormatter<'static>> {
+        Serializer::with_formatter(writer, PrettyFormatter::new())
+    }
+}
+
+impl<W, F> Serializer<W, F> {
+    /// Returns a reference to the underlying writer.
+    pub fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    /// Returns a mutable reference to the underlying writer.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// The writer, which has the text of the values written.
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
+}
+
+impl<W: io::Write, F: Formatter> Serializer<W, F> {
+    /// A serializer writing into `writer`, its whitespace placed by
+    /// `formatter`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use json::{PrettyFormatter, Serializer};
+    /// use serde::Serialize;
+    ///
+    /// let mut ser = Serializer::with_formatter(Vec::<u8>::new(), PrettyFormatter::with_indent(b"\t"));
+    /// (1, (2, 3)).serialize(&mut ser).unwrap();
+    /// assert_eq!(ser.into_inner(), b"[\n\t1,\n\t[\n\t\t2,\n\t\t3\n\t]\n]".to_vec());
+    /// ```
+    pub fn with_formatter(writer: W, formatter: F) -> Serializer<W, F> {
+        Serializer {
+            writer,
+            formatter,
+            out: Vec::new(),
+            depth: 0,
+            keep: false,
+        }
+    }
+
+    // Hands the text gathered to the writer.
+    fn hand(&mut self) -> Result<()> {
+        if self.keep || self.out.is_empty() {
+            return Ok(());
+        }
+        let r = self.writer.write_all(self.out.as_slice());
+        self.out.clear();
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) => Err(Error::io(e)),
+        }
+    }
+
+    // Before an element: once SPILL bytes have gathered, they go to the
+    // writer.
+    fn spill(&mut self) -> Result<()> {
+        if self.out.len() >= SPILL {
+            return self.hand();
+        }
+        Ok(())
+    }
+
+    // After a value: a whole one (nothing open around it) goes to the
+    // writer.
+    fn done(&mut self) -> Result<()> {
+        if self.depth == 0 {
+            return self.hand();
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, s: &str) {
+        let out = &mut self.out;
+        out.push(b'"');
+        // Runs of bytes that need no escape are copied whole (the bytes
+        // escaped are ASCII: the runs are whole characters).
+        let b = s.as_bytes();
+        let mut run = 0;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c >= 0x20 && c != b'"' && c != b'\\' {
+                i += 1;
+                continue;
+            }
+            out.extend_from_slice(&b[run..i]);
+            match c {
+                b'"' => out.extend_from_slice("\\\"".as_bytes()),
+                b'\\' => out.extend_from_slice("\\\\".as_bytes()),
+                b'\n' => out.extend_from_slice("\\n".as_bytes()),
+                b'\r' => out.extend_from_slice("\\r".as_bytes()),
+                b'\t' => out.extend_from_slice("\\t".as_bytes()),
+                _ => {
+                    out.extend_from_slice("\\u00".as_bytes());
+                    out.push(HEX[(c >> 4) as usize]);
+                    out.push(HEX[(c & 15) as usize]);
+                }
+            }
+            i += 1;
+            run = i;
+        }
+        out.extend_from_slice(&b[run..]);
+        out.push(b'"');
+    }
+
+    fn open(&mut self, array: bool) {
+        self.depth += 1;
+        if array {
+            self.formatter.begin_array(&mut self.out);
+        } else {
+            self.formatter.begin_object(&mut self.out);
+        }
+    }
+
+    // A key and what follows it, before the value.
+    fn key(&mut self, k: &str, first: bool) -> Result<()> {
+        self.spill()?;
+        self.formatter.begin_object_key(&mut self.out, first);
+        self.string(k);
+        self.formatter.end_object_key(&mut self.out);
+        self.formatter.begin_object_value(&mut self.out);
+        Ok(())
+    }
+
+    // {"variant": (the content follows)
+    fn variant_open(&mut self, variant: &str) -> Result<()> {
+        self.open(false);
+        self.key(variant, true)
+    }
+
+    // The } of {"variant": content}.
+    fn variant_close(&mut self) -> Result<()> {
+        self.formatter.end_object_value(&mut self.out);
+        self.depth -= 1;
+        self.formatter.end_object(&mut self.out);
+        self.done()
+    }
+}
+
+const HEX: &[u8] = b"0123456789abcdef";
+
+// How much text gathers before a Serializer hands it to its writer.
+const SPILL: usize = 32768;
+
+/// Where a [`Serializer`] puts whitespace and punctuation between the
+/// values it writes.
+///
+/// Each method appends to `out`, the text being written; the defaults write
+/// compact JSON. [`CompactFormatter`] and [`PrettyFormatter`] implement it.
+pub trait Formatter {
+    /// Before an array's first element: `[`.
+    fn begin_array(&mut self, out: &mut Vec<u8>) {
+        out.push(b'[');
+    }
+
+    /// After an array's last element: `]`.
+    fn end_array(&mut self, out: &mut Vec<u8>) {
+        out.push(b']');
+    }
+
+    /// Before an element: `,` unless it is the first.
+    fn begin_array_value(&mut self, out: &mut Vec<u8>, first: bool) {
+        if !first {
+            out.push(b',');
+        }
+    }
+
+    /// After an element.
+    fn end_array_value(&mut self, _out: &mut Vec<u8>) {}
+
+    /// Before an object's first member: `{`.
+    fn begin_object(&mut self, out: &mut Vec<u8>) {
+        out.push(b'{');
+    }
+
+    /// After an object's last member: `}`.
+    fn end_object(&mut self, out: &mut Vec<u8>) {
+        out.push(b'}');
+    }
+
+    /// Before a member's key: `,` unless it is the first.
+    fn begin_object_key(&mut self, out: &mut Vec<u8>, first: bool) {
+        if !first {
+            out.push(b',');
+        }
+    }
+
+    /// After a member's key.
+    fn end_object_key(&mut self, _out: &mut Vec<u8>) {}
+
+    /// Before a member's value: `:`.
+    fn begin_object_value(&mut self, out: &mut Vec<u8>) {
+        out.push(b':');
+    }
+
+    /// After a member's value.
+    fn end_object_value(&mut self, _out: &mut Vec<u8>) {}
+}
+
+/// Compact JSON: no whitespace.
+#[derive(Clone, Debug, Default)]
+pub struct CompactFormatter;
+
+impl Formatter for CompactFormatter {}
+
+/// Pretty-printed JSON: each array element and object member on a line of
+/// its own, indented by a string per level (two spaces by default), `": "`
+/// after a key, and `[]` and `{}` for empty arrays and objects.
+#[derive(Clone, Debug)]
+pub struct PrettyFormatter<'a> {
+    indent: &'a [u8],
+    current_indent: usize,
+    has_value: bool,
+}
+
+impl PrettyFormatter<'static> {
+    /// Two spaces per level.
+    pub fn new() -> PrettyFormatter<'static> {
+        PrettyFormatter::with_indent(b"  ")
+    }
+}
+
+impl<'a> PrettyFormatter<'a> {
+    /// `indent` per level (spaces or tabs: it is put into the text as it
+    /// is).
+    pub fn with_indent(indent: &'a [u8]) -> PrettyFormatter<'a> {
+        PrettyFormatter {
+            indent,
+            current_indent: 0,
+            has_value: false,
+        }
+    }
+
+    fn newline(&self, out: &mut Vec<u8>) {
+        out.push(b'\n');
+        for _ in 0..self.current_indent {
+            out.extend_from_slice(self.indent);
+        }
+    }
+}
+
+impl Default for PrettyFormatter<'static> {
+    fn default() -> PrettyFormatter<'static> {
+        PrettyFormatter::new()
+    }
+}
+
+impl<'a> Formatter for PrettyFormatter<'a> {
+    fn begin_array(&mut self, out: &mut Vec<u8>) {
+        self.current_indent += 1;
+        self.has_value = false;
+        out.push(b'[');
+    }
+
+    fn end_array(&mut self, out: &mut Vec<u8>) {
+        self.current_indent -= 1;
+        if self.has_value {
+            self.newline(out);
+        }
+        out.push(b']');
+    }
+
+    fn begin_array_value(&mut self, out: &mut Vec<u8>, first: bool) {
+        if !first {
+            out.push(b',');
+        }
+        self.newline(out);
+    }
+
+    fn end_array_value(&mut self, _out: &mut Vec<u8>) {
+        self.has_value = true;
+    }
+
+    fn begin_object(&mut self, out: &mut Vec<u8>) {
+        self.current_indent += 1;
+        self.has_value = false;
+        out.push(b'{');
+    }
+
+    fn end_object(&mut self, out: &mut Vec<u8>) {
+        self.current_indent -= 1;
+        if self.has_value {
+            self.newline(out);
+        }
+        out.push(b'}');
+    }
+
+    fn begin_object_key(&mut self, out: &mut Vec<u8>, first: bool) {
+        if !first {
+            out.push(b',');
+        }
+        self.newline(out);
+    }
+
+    fn begin_object_value(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(": ".as_bytes());
+    }
+
+    fn end_object_value(&mut self, _out: &mut Vec<u8>) {
+        self.has_value = true;
+    }
+}
+
+/// An array or object being written by a [`Serializer`].
+///
+/// It implements `SerializeSeq`, `SerializeMap`, `SerializeStruct` and the
+/// other compound serializers of `serde::ser`; `end` writes the
+/// closing `]` or `}` (for an enum variant's content, also the `}` of the
+/// `{"Variant": ...}` around it).
+pub struct Compound<'a, W, F> {
+    ser: &'a mut Serializer<W, F>,
+    first: bool,
+    array: bool,
+    variant: bool,
+}
+
+fn compound<'a, W: io::Write, F: Formatter>(
+    ser: &'a mut Serializer<W, F>,
+    array: bool,
+    variant: bool,
+) -> Compound<'a, W, F> {
+    ser.open(array);
+    Compound {
+        ser,
+        first: true,
+        array,
+        variant,
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> Compound<'a, W, F> {
+    fn element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.ser.spill()?;
+        self.ser
+            .formatter
+            .begin_array_value(&mut self.ser.out, self.first);
+        self.first = false;
+        value.serialize(&mut *self.ser)?;
+        self.ser.formatter.end_array_value(&mut self.ser.out);
+        Ok(())
+    }
+
+    fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.ser.key(key, self.first)?;
+        self.first = false;
+        value.serialize(&mut *self.ser)?;
+        self.ser.formatter.end_object_value(&mut self.ser.out);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        let ser = self.ser;
+        ser.depth -= 1;
+        if self.array {
+            ser.formatter.end_array(&mut ser.out);
+        } else {
+            ser.formatter.end_object(&mut ser.out);
+        }
+        if self.variant {
+            return ser.variant_close();
+        }
+        ser.done()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Compound<'a, W, F>;
+    type SerializeTuple = Compound<'a, W, F>;
+    type SerializeTupleStruct = Compound<'a, W, F>;
+    type SerializeTupleVariant = Compound<'a, W, F>;
+    type SerializeMap = Compound<'a, W, F>;
+    type SerializeStruct = Compound<'a, W, F>;
+    type SerializeStructVariant = Compound<'a, W, F>;
+
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        self.out
+            .extend_from_slice(if v { "true" } else { "false" }.as_bytes());
+        self.done()
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        if v < 0 {
+            self.out.push(b'-');
+        }
+        push_u64(&mut self.out, v.unsigned_abs());
+        self.done()
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        push_u64(&mut self.out, v);
+        self.done()
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        self.out.extend_from_slice(format!("{}", v).as_bytes());
+        self.done()
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        self.out.extend_from_slice(format!("{}", v).as_bytes());
+        self.done()
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<()> {
+        push_float(&mut self.out, v as f64, 16);
+        self.done()
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<()> {
+        push_float(&mut self.out, v, 0);
+        self.done()
+    }
+
+    fn serialize_str(self, v: &str) -> Result<()> {
+        self.string(v);
+        self.done()
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
+        let mut c = compound(self, true, false);
+        for b in v.iter() {
+            c.element(b)?;
+        }
+        c.finish()
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        self.serialize_unit()
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<()> {
+        self.out.extend_from_slice("null".as_bytes());
+        self.done()
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
+        self.serialize_unit()
+    }
+
+    fn serialize_unit_variant(self, _name: &str, _variant_index: u32, variant: &str) -> Result<()> {
+        self.serialize_str(variant)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &str, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        value: &T,
+    ) -> Result<()> {
+        self.variant_open(variant)?;
+        value.serialize(&mut *self)?;
+        self.variant_close()
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
+        Ok(compound(self, true, false))
+    }
+
+    fn serialize_tuple(self, _len: usize) -> Result<Compound<'a, W, F>> {
+        Ok(compound(self, true, false))
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
+        Ok(compound(self, true, false))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
+        self.variant_open(variant)?;
+        Ok(compound(self, true, true))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
+        Ok(compound(self, false, false))
+    }
+
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
+        Ok(compound(self, false, false))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
+        self.variant_open(variant)?;
+        Ok(compound(self, false, true))
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeSeq for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeTuple for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeTupleStruct for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeTupleVariant for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeMap for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
+        self.ser.spill()?;
+        self.ser
+            .formatter
+            .begin_object_key(&mut self.ser.out, self.first);
+        self.first = false;
+        key.serialize(KeyWriter {
+            ser: &mut *self.ser,
+        })?;
+        self.ser.formatter.end_object_key(&mut self.ser.out);
+        self.ser.formatter.begin_object_value(&mut self.ser.out);
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut *self.ser)?;
+        self.ser.formatter.end_object_value(&mut self.ser.out);
+        Ok(())
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeStruct for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.field(key, value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl<'a, W: io::Write, F: Formatter> SerializeStructVariant for Compound<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.field(key, value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+// The decimal digits of v appended to out (no string made for them).
+pub(crate) fn push_u64(out: &mut Vec<u8>, v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = 20;
+    let mut x = v;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (x % 10) as u8;
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+// A float as Display writes it (style 0; 16: an f32's shortest digits),
+// NaN and the infinities as null.
+pub(crate) fn push_float(out: &mut Vec<u8>, v: f64, style: u8) {
+    if v.is_nan() || v.is_infinite() {
+        out.extend_from_slice("null".as_bytes());
+        return;
+    }
+    let s = if style == 16 {
+        format!("{}", v as f32)
+    } else {
+        format!("{}", v)
+    };
+    out.extend_from_slice(s.as_bytes());
+}
+
+pub(crate) fn key_error() -> Error {
+    error(
+        "json: a map key must be a string, an integer, a bool or a char".to_string(),
+        usize::MAX,
+        Category::Data,
+    )
+}
+
+// A map's key: a string, an integer, a bool or a char (written as a string).
+struct KeyWriter<'a, W, F> {
+    ser: &'a mut Serializer<W, F>,
+}
+
+impl<'a, W: io::Write, F: Formatter> ser::Serializer for KeyWriter<'a, W, F> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Compound<'a, W, F>;
+    type SerializeTuple = Compound<'a, W, F>;
+    type SerializeTupleStruct = Compound<'a, W, F>;
+    type SerializeTupleVariant = Compound<'a, W, F>;
+    type SerializeMap = Compound<'a, W, F>;
+    type SerializeStruct = Compound<'a, W, F>;
+    type SerializeStructVariant = Compound<'a, W, F>;
+
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        self.serialize_str(if v { "true" } else { "false" })
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        let out = &mut self.ser.out;
+        out.push(b'"');
+        if v < 0 {
+            out.push(b'-');
+        }
+        push_u64(out, v.unsigned_abs());
+        out.push(b'"');
+        Ok(())
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        let out = &mut self.ser.out;
+        out.push(b'"');
+        push_u64(out, v);
+        out.push(b'"');
+        Ok(())
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        self.serialize_str(format!("{}", v).as_str())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        self.serialize_str(format!("{}", v).as_str())
+    }
+
+    fn serialize_f64(self, _v: f64) -> Result<()> {
+        Err(key_error())
+    }
+
+    fn serialize_str(self, v: &str) -> Result<()> {
+        self.ser.string(v);
+        Ok(())
+    }
+
+    fn serialize_bytes(self, _v: &[u8]) -> Result<()> {
+        Err(key_error())
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        Err(key_error())
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<()> {
+        Err(key_error())
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
+        Err(key_error())
+    }
+
+    fn serialize_unit_variant(self, _name: &str, _variant_index: u32, variant: &str) -> Result<()> {
+        self.serialize_str(variant)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &str, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _value: &T,
+    ) -> Result<()> {
+        Err(key_error())
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+
+    fn serialize_tuple(self, _len: usize) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
+        Err(key_error())
+    }
+}
