@@ -124,7 +124,8 @@ impl Error {
     /// ```
     /// use json::{self, Category};
     ///
-    /// assert_eq!(json::from_str::<i32>("tru").unwrap_err().classify(), Category::Syntax);
+    /// assert_eq!(json::from_str::<i32>("trux").unwrap_err().classify(), Category::Syntax);
+    /// assert_eq!(json::from_str::<i32>("tru").unwrap_err().classify(), Category::Eof);
     /// assert_eq!(json::from_str::<i32>("true").unwrap_err().classify(), Category::Data);
     /// assert_eq!(json::from_str::<Vec<i32>>("[1,").unwrap_err().classify(), Category::Eof);
     /// ```

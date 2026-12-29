@@ -842,17 +842,18 @@ pub(crate) fn push_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&buf[i..]);
 }
 
-// A float as Display writes it (style 0; 16: an f32's shortest digits),
-// NaN and the infinities as null.
+// The shortest digits that read back as the same float (style 16: the same
+// f32), always with a fraction or an exponent, so that it stays a float: 1.0,
+// 1e300. NaN and the infinities as null.
 pub(crate) fn push_float(out: &mut Vec<u8>, v: f64, style: u8) {
     if v.is_nan() || v.is_infinite() {
         out.extend_from_slice("null".as_bytes());
         return;
     }
     let s = if style == 16 {
-        format!("{}", v as f32)
+        format!("{:?}", v as f32)
     } else {
-        format!("{}", v)
+        format!("{:?}", v)
     };
     out.extend_from_slice(s.as_bytes());
 }

@@ -176,13 +176,19 @@ impl<'a> Read<'a> for SliceRead<'a> {
 
     fn next_part(&mut self) -> Result<bool> {
         if self.state == 0 {
-            if std::str::from_utf8(self.b).is_err() {
+            if let Err(bad) = std::str::from_utf8(self.b) {
                 self.state = 2;
-                return Err(error(
-                    "json: invalid UTF-8".to_string(),
-                    usize::MAX,
-                    Category::Syntax,
-                ));
+                let at = bad.valid_up_to();
+                let mut e = error("json: invalid UTF-8".to_string(), at, Category::Syntax);
+                e.line = 1;
+                e.column = at + 1;
+                for (k, c) in self.b[..at].iter().enumerate() {
+                    if *c == b'\n' {
+                        e.line += 1;
+                        e.column = at - k;
+                    }
+                }
+                return Err(e);
             }
             if !self.b.is_empty() {
                 self.state = 1;
@@ -457,6 +463,17 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         self.locate(error(format!("json: {}", msg), pos, category))
     }
 
+    // The error for a token cut short: that of error_at, of the kind Eof if
+    // the input ended in it.
+    fn cut_short(&mut self, msg: &str, pos: usize) -> Error {
+        let ended = self.eof && self.i >= self.cur_len();
+        let mut e = self.error_at(msg, pos);
+        if ended && e.category == Category::Syntax {
+            e.category = Category::Eof;
+        }
+        e
+    }
+
     fn error(&mut self, msg: &str) -> Error {
         let p = self.pos();
         self.error_at(msg, p)
@@ -606,7 +623,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         // (Over the end of read.slice().)
         for j in 0..wb.len() {
             if self.peek_raw() != Some(wb[j]) {
-                return Err(self.error_at(msg, at));
+                return Err(self.cut_short(msg, at));
             }
             self.i += 1;
         }
@@ -717,7 +734,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                     if cp >= 0xD800 && cp < 0xDC00 {
                         let p = self.pos();
                         if self.next() != b'\\' || self.next() != b'u' {
-                            return Err(self.error_at("invalid \\u escape", p));
+                            return Err(self.cut_short("invalid \\u escape", p));
                         }
                         let lo = self.hex()?;
                         if lo < 0xDC00 || lo > 0xDFFF {
@@ -750,7 +767,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         let mut j = 0;
         while j < 4 {
             if self.i >= self.cur_len() && !self.more() {
-                return Err(self.error_at("short \\u escape", p));
+                return Err(self.cut_short("short \\u escape", p));
             }
             d[j] = self.read.slice()[self.i];
             self.i += 1;
@@ -794,7 +811,8 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
     // A number's text (RFC 8259:
     // -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?), a slice of read.slice()
-    // or in scratch (valid until the next read).
+    // or in scratch (valid until the next read). When reading failed in it,
+    // more digits may have followed: that error.
     fn number<'s>(&'s mut self) -> Result<&'s str> {
         self.ws();
         let start = self.pos();
@@ -829,6 +847,9 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             if self.digits() == 0 {
                 return self.fail("invalid number");
             }
+        }
+        if let Some(e) = self.err.take() {
+            return Err(e);
         }
         if self.scratch.is_empty() {
             let b = self.read.slice();
@@ -874,6 +895,23 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         let start = self.pos();
         let t = self.number()?;
         visit_number_text(t, start, v)
+    }
+
+    // A number for an integer type to the visitor (-0 is 0 here), or any
+    // other value.
+    fn integer<V: Visitor<'de>>(&mut self, v: V) -> Result<V::Value> {
+        let c = self.peek();
+        let r = if c == b'-' || (c >= b'0' && c <= b'9') {
+            let start = self.pos();
+            let t = self.number()?;
+            visit_integer_text(t, start, v)
+        } else {
+            self.any(v)
+        };
+        match r {
+            Ok(x) => Ok(x),
+            Err(e) => Err(self.fix(e)),
+        }
     }
 
     // Skips a value of any type.
@@ -1023,17 +1061,24 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
 // A number's text t (read at offset start) to the visitor: an integer if
 // it has no fraction or exponent (u64, else i64, else a float), else a
-// float.
+// float. -0 is a float, as an integer has no such zero.
 fn visit_number_text<'de, V: Visitor<'de>>(t: &str, start: usize, v: V) -> Result<V::Value> {
     if !t.contains('.') && !t.contains('e') && !t.contains('E') {
         if let Ok(n) = t.parse::<u64>() {
             return v.visit_u64(n);
         }
         if let Ok(n) = t.parse::<i64>() {
-            return v.visit_i64(n);
+            if n != 0 {
+                return v.visit_i64(n);
+            }
         }
     }
     match t.parse::<f64>() {
+        Ok(x) if x.is_infinite() => Err(error(
+            "json: number out of range".to_string(),
+            start,
+            Category::Syntax,
+        )),
         Ok(x) => v.visit_f64(x),
         Err(_) => Err(error(
             format!("json: invalid number {}", t),
@@ -1041,6 +1086,14 @@ fn visit_number_text<'de, V: Visitor<'de>>(t: &str, start: usize, v: V) -> Resul
             Category::Syntax,
         )),
     }
+}
+
+// The same for an integer type.
+fn visit_integer_text<'de, V: Visitor<'de>>(t: &str, start: usize, v: V) -> Result<V::Value> {
+    if t == "-0" {
+        return v.visit_u64(0);
+    }
+    visit_number_text(t, start, v)
 }
 
 impl<'a> Deserializer<StrRead<'a>> {
@@ -1192,6 +1245,38 @@ impl<'de, 'a, R: Read<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> {
             Ok(x) => Ok(x),
             Err(e) => Err(self.fix(e)),
         }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        self.integer(v)
     }
 
     // (An integer of any size up to 128 bits, read from its digits.)
@@ -1359,16 +1444,20 @@ impl<'de, 's> MapKey<'de, 's> {
     fn number<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         let s = self.s.as_str();
         let mut inner = Deserializer::from_str(s);
-        let r = match inner.number() {
-            Ok(t) => {
-                let txt = t.to_string();
-                if inner.pos() < s.len() {
-                    inner.fail("invalid number")
-                } else {
-                    visit_number_text(txt.as_str(), 0, v)
+        let r = if s.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+            match inner.number() {
+                Ok(t) => {
+                    let txt = t.to_string();
+                    if inner.pos() < s.len() {
+                        inner.fail("invalid number")
+                    } else {
+                        visit_integer_text(txt.as_str(), 0, v)
+                    }
                 }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
+        } else {
+            inner.fail("expected a value")
         };
         match r {
             Ok(x) => Ok(x),
@@ -1673,7 +1762,13 @@ impl<'de, R: Read<'de>, T: Deserialize<'de>> Iterator for StreamDeserializer<'de
             Ok(v) => {
                 self.offset = self.de.pos();
                 if !delimited {
-                    match self.de.peek_raw() {
+                    let next = self.de.peek_raw();
+                    if let Some(e) = self.de.err.take() {
+                        // (The value may have gone on.)
+                        self.failed = true;
+                        return Some(Err(e));
+                    }
+                    match next {
                         None | Some(b' ') | Some(b'\n') | Some(b'\t') | Some(b'\r')
                         | Some(b'"') | Some(b'[') | Some(b']') | Some(b'{') | Some(b'}')
                         | Some(b',') | Some(b':') => {}

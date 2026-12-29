@@ -165,7 +165,7 @@ fn errors_agree_with_line_and_column() {
             "json: expected a value at offset 0",
             1,
             1,
-            Category::Syntax,
+            Category::Eof,
         ),
         (
             "[\n  1,\n  x]",
@@ -200,7 +200,7 @@ fn errors_agree_with_line_and_column() {
             "json: short \\u escape at offset 5",
             1,
             6,
-            Category::Syntax,
+            Category::Eof,
         ),
         (
             "\"\\ud800x\"",
@@ -431,4 +431,56 @@ fn reader_errors() {
     };
     assert!(json::from_reader::<_, Vec<String>>(bad).unwrap_err().is_syntax());
     assert!(json::from_slice::<String>(b"\"\xff\"").unwrap_err().is_syntax());
+}
+
+// A number that reading failed in may have had more digits: the error, not a
+// shorter number.
+#[test]
+fn a_number_cut_by_an_error() {
+    let r: Vec<Result<i32, Error>> = Deserializer::from_reader(Failing {
+        b: b"7 123".to_vec(),
+        done: false,
+    })
+    .into_iter()
+    .collect();
+    assert_eq!(r.len(), 2);
+    assert_eq!(*r[0].as_ref().unwrap(), 7);
+    assert!(r[1].as_ref().unwrap_err().is_io());
+
+    let e = json::from_reader::<_, Value>(Failing {
+        b: b"[1.5".to_vec(),
+        done: false,
+    })
+    .unwrap_err();
+    assert!(e.is_io());
+}
+
+#[test]
+fn invalid_utf8_of_a_slice_has_its_place() {
+    let e = json::from_slice::<Value>(b"[1,\n \"a\xff\"]").unwrap_err();
+    assert_eq!(e.to_string(), "json: invalid UTF-8 at offset 7");
+    assert_eq!((e.line(), e.column()), (2, 4));
+    assert!(e.is_syntax());
+}
+
+#[test]
+fn input_cut_in_a_token_is_eof() {
+    for text in [
+        "t",
+        "[nul",
+        "\"\\u",
+        "\"\\u12",
+        "\"\\ud83d",
+        "\"\\ud83d\\",
+        "-",
+        "1.",
+        "1e",
+    ] {
+        let e = json::from_str::<Value>(text).unwrap_err();
+        assert!(e.is_eof(), "{}: {}", text, e);
+    }
+    for text in ["tx", "[nulx", "\"\\u12x4\"", "\"\\ud83dx", "1.x"] {
+        let e = json::from_str::<Value>(text).unwrap_err();
+        assert!(e.is_syntax(), "{}: {}", text, e);
+    }
 }

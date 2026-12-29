@@ -69,8 +69,8 @@ fn doc() -> Doc<'static> {
 fn encode_decode_roundtrip() {
     let d = doc();
     let s = json::to_string(&d).unwrap();
-    let want_ba = "{\"title\":\"q\\\"uote\\n\",\"tags\":[\"x\",\"y\"],\"origin\":{\"x\":-3,\"y\":0.5},\"shapes\":[{\"Circle\":1.5},{\"Rect\":{\"w\":2,\"h\":3}},{\"Line\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":1}]},\"Empty\"],\"scale\":null,\"parent\":{\"x\":9,\"y\":9},\"ok\":true,\"c\":\"é\",\"pair\":[255,-1],\"grid\":[1,-2,3],\"m\":{\"b\":2,\"a\":1},\"ids\":{\"7\":\"seven\"},\"len\":2.5,\"note\":\"hi\"}";
-    let want_ab = "{\"title\":\"q\\\"uote\\n\",\"tags\":[\"x\",\"y\"],\"origin\":{\"x\":-3,\"y\":0.5},\"shapes\":[{\"Circle\":1.5},{\"Rect\":{\"w\":2,\"h\":3}},{\"Line\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":1}]},\"Empty\"],\"scale\":null,\"parent\":{\"x\":9,\"y\":9},\"ok\":true,\"c\":\"é\",\"pair\":[255,-1],\"grid\":[1,-2,3],\"m\":{\"a\":1,\"b\":2},\"ids\":{\"7\":\"seven\"},\"len\":2.5,\"note\":\"hi\"}";
+    let want_ba = "{\"title\":\"q\\\"uote\\n\",\"tags\":[\"x\",\"y\"],\"origin\":{\"x\":-3,\"y\":0.5},\"shapes\":[{\"Circle\":1.5},{\"Rect\":{\"w\":2,\"h\":3}},{\"Line\":[{\"x\":0,\"y\":0.0},{\"x\":1,\"y\":1.0}]},\"Empty\"],\"scale\":null,\"parent\":{\"x\":9,\"y\":9.0},\"ok\":true,\"c\":\"é\",\"pair\":[255,-1],\"grid\":[1,-2,3],\"m\":{\"b\":2,\"a\":1},\"ids\":{\"7\":\"seven\"},\"len\":2.5,\"note\":\"hi\"}";
+    let want_ab = "{\"title\":\"q\\\"uote\\n\",\"tags\":[\"x\",\"y\"],\"origin\":{\"x\":-3,\"y\":0.5},\"shapes\":[{\"Circle\":1.5},{\"Rect\":{\"w\":2,\"h\":3}},{\"Line\":[{\"x\":0,\"y\":0.0},{\"x\":1,\"y\":1.0}]},\"Empty\"],\"scale\":null,\"parent\":{\"x\":9,\"y\":9.0},\"ok\":true,\"c\":\"é\",\"pair\":[255,-1],\"grid\":[1,-2,3],\"m\":{\"a\":1,\"b\":2},\"ids\":{\"7\":\"seven\"},\"len\":2.5,\"note\":\"hi\"}";
     assert!(s.as_str() == want_ba || s.as_str() == want_ab);
     let back: Doc = json::from_str(s.as_str()).unwrap();
     assert_eq!(&back, &d);
@@ -136,7 +136,7 @@ fn zero_copy_borrow() {
 
 #[test]
 fn pretty() {
-    assert_eq!(json::to_string_pretty(&Point { x: 1, y: 2.0 }).unwrap().as_str(), "{\n  \"x\": 1,\n  \"y\": 2\n}");
+    assert_eq!(json::to_string_pretty(&Point { x: 1, y: 2.0 }).unwrap().as_str(), "{\n  \"x\": 1,\n  \"y\": 2.0\n}");
 }
 
 #[test]
@@ -587,4 +587,50 @@ fn more_std_types_round_trip() {
     let mut hv = trip(&h).1.into_sorted_vec();
     hv.sort();
     assert_eq!(hv, vec![1, 2, 3]);
+}
+
+// A float stays a float and keeps its value, also as a Value.
+#[test]
+fn floats_round_trip() {
+    for (x, text) in [
+        (1.0, "1.0"),
+        (-0.0, "-0.0"),
+        (1e300, "1e300"),
+        (5e-324, "5e-324"),
+        (f64::MAX, "1.7976931348623157e308"),
+        (0.1, "0.1"),
+    ] {
+        assert_eq!(json::to_string(&x).unwrap(), text);
+        let v = json::Value::Number(json::Number::Float(x));
+        assert_eq!(v.to_string(), text);
+        let back: json::Value = json::from_str(text).unwrap();
+        assert_eq!(back, v);
+        assert_eq!(back.as_f64().unwrap().to_bits(), x.to_bits());
+    }
+    let zero: f64 = json::from_str("-0").unwrap();
+    assert!(zero.is_sign_negative());
+    assert_eq!(json::from_str::<i32>("-0").unwrap(), 0);
+    assert_eq!(json::from_str::<u8>("-0").unwrap(), 0);
+}
+
+#[test]
+fn numbers_out_of_range() {
+    let e = json::from_str::<json::Value>("[1e999]").unwrap_err();
+    assert_eq!(e.to_string(), "json: number out of range at offset 1");
+    assert!(e.is_syntax());
+    assert!(json::from_str::<f64>("-1e999").is_err());
+    let long = "9".repeat(400);
+    assert!(json::from_str::<f64>(long.as_str()).is_err());
+    assert_eq!(json::from_str::<f64>("1e-999").unwrap(), 0.0);
+}
+
+#[test]
+fn number_keys_have_no_whitespace() {
+    use std::collections::BTreeMap;
+
+    type Map = BTreeMap<i32, i32>;
+    assert_eq!(json::from_str::<Map>("{\"-1\": 1}").unwrap().get(&-1), Some(&1));
+    for bad in ["{\" 1\": 1}", "{\"1 \": 1}", "{\"\": 1}", "{\"x\": 1}"] {
+        assert!(json::from_str::<Map>(bad).is_err(), "{}", bad);
+    }
 }
